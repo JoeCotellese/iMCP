@@ -856,10 +856,7 @@ actor ServerNetworkManager {
             parentManager: self
         )
 
-        // Store the connection manager
-        connections[connectionID] = connectionManager
-
-        // Start a task to monitor connection state
+        // Start a task to handle connection setup
         let task = Task {
             // Ensure this task is removed from the registry upon completion (success or handled failure)
             // so the timeout logic below doesn't act on an already completed task.
@@ -881,6 +878,9 @@ actor ServerNetworkManager {
                     await approvalHandler(connectionID, clientInfo)
                 }
 
+                // Register connection only after successful handshake
+                // This prevents notifyToolListChanged() from being called on uninitialized servers
+                self.connections[connectionID] = connectionManager
                 log.notice("Connection \(connectionID) successfully established")
             } catch {
                 log.error("Failed to establish connection \(connectionID): \(error)")
@@ -896,16 +896,20 @@ actor ServerNetworkManager {
             try? await Task.sleep(nanoseconds: 10_000_000_000)  // 10 seconds
 
             // Check if the setup task is still in the registry. If so, it implies
-            // it hasn't completed its defer block (e.g., it's stuck or genuinely timed out)
-            // and wasn't cleaned up by an error path calling removeConnection.
-            // Also, ensure the connection object itself still exists.
-            if self.connectionTasks[connectionID] != nil,  // Task entry still exists (meaning it hasn't completed defer)
-                self.connections[connectionID] != nil
-            {  // Connection object still exists
+            // it hasn't completed its defer block (e.g., it's stuck or genuinely timed out).
+            // With deferred registration, we only check connectionTasks since the connection
+            // won't be in the connections dictionary until after successful handshake.
+            if self.connectionTasks[connectionID] != nil {
                 log.warning(
                     "Connection \(connectionID) setup timed out (task still in registry), closing it"
                 )
-                await removeConnection(connectionID)
+                // Cancel the task and clean up
+                self.connectionTasks[connectionID]?.cancel()
+                self.connectionTasks.removeValue(forKey: connectionID)
+                // Also remove from connections if it was somehow added
+                if self.connections[connectionID] != nil {
+                    await removeConnection(connectionID)
+                }
             }
         }
     }
