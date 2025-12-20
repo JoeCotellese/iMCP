@@ -1,4 +1,5 @@
 import AppKit
+import Logging
 import MCP
 import Network
 import OSLog
@@ -455,12 +456,156 @@ final class ServerController: ObservableObject {
 
 // MARK: - Connection Management Components
 
+// ABOUTME: SafeNetworkTransport replaces MCP SDK's NetworkTransport until Issue #137 is fixed upstream.
+// ABOUTME: Remove this and use NetworkTransport directly once the SDK fix is merged.
+
+/// Temporary replacement for MCP SDK's NetworkTransport.
+/// The SDK's NetworkTransport has a race condition in connect() that causes
+/// CheckedContinuation to be resumed multiple times, crashing the app.
+/// See: https://github.com/modelcontextprotocol/swift-sdk/issues/137
+///
+/// TODO: Remove this class and use NetworkTransport once the upstream fix is merged.
+actor SafeNetworkTransport: Transport {
+    private let connection: NWConnection
+    public nonisolated let logger: Logging.Logger
+
+    private var isConnected = false
+    private var receiveStream: AsyncThrowingStream<Data, Swift.Error>?
+    private var receiveContinuation: AsyncThrowingStream<Data, Swift.Error>.Continuation?
+
+    init(connection: NWConnection, logger: Logging.Logger? = nil) {
+        self.connection = connection
+        self.logger = logger ?? Logging.Logger(label: "SafeNetworkTransport")
+    }
+
+    public func connect() async throws {
+        guard !isConnected else { return }
+
+        let _: Void = try await withCheckedThrowingContinuation { continuation in
+            var hasResumed = false
+            let lock = NSLock()
+
+            let resumeOnce: (Swift.Error?) -> Void = { error in
+                lock.lock()
+                defer { lock.unlock() }
+                guard !hasResumed else { return }
+                hasResumed = true
+                if let error = error {
+                    continuation.resume(throwing: error)
+                } else {
+                    continuation.resume()
+                }
+            }
+
+            connection.stateUpdateHandler = { [weak self] state in
+                Task { [weak self] in
+                    switch state {
+                    case .ready:
+                        self?.logger.debug("SafeNetworkTransport: Connection ready")
+                        resumeOnce(nil)
+                    case .failed(let error):
+                        self?.logger.error("SafeNetworkTransport: Connection failed: \(error.localizedDescription)")
+                        resumeOnce(error)
+                    case .cancelled:
+                        self?.logger.debug("SafeNetworkTransport: Connection cancelled")
+                        resumeOnce(MCPError.connectionClosed)
+                    case .preparing, .setup, .waiting:
+                        self?.logger.debug("SafeNetworkTransport: Connection transitioning")
+                    @unknown default:
+                        break
+                    }
+                }
+            }
+
+            connection.start(queue: .main)
+        }
+
+        isConnected = true
+        // Note: receive() will start the receive loop when called
+    }
+
+    public func disconnect() async {
+        isConnected = false
+        receiveContinuation?.finish()
+        receiveContinuation = nil
+        connection.cancel()
+    }
+
+    public func send(_ data: Data) async throws {
+        guard isConnected else {
+            throw MCPError.connectionClosed
+        }
+
+        let _: Void = try await withCheckedThrowingContinuation { continuation in
+            var hasResumed = false
+            let lock = NSLock()
+
+            connection.send(content: data, completion: .contentProcessed { error in
+                lock.lock()
+                defer { lock.unlock() }
+                guard !hasResumed else { return }
+                hasResumed = true
+
+                if let error = error {
+                    continuation.resume(throwing: error)
+                } else {
+                    continuation.resume()
+                }
+            })
+        }
+    }
+
+    public func receive() -> AsyncThrowingStream<Data, Swift.Error> {
+        if let stream = receiveStream {
+            return stream
+        }
+        // Create the stream and start receiving
+        let (stream, continuation) = AsyncThrowingStream<Data, Swift.Error>.makeStream()
+        self.receiveStream = stream
+        self.receiveContinuation = continuation
+
+        // Start the receive loop if we're connected
+        if isConnected {
+            startReceiving(continuation: continuation)
+        }
+
+        return stream
+    }
+
+    private func startReceiving(continuation: AsyncThrowingStream<Data, Swift.Error>.Continuation) {
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, isComplete, error in
+            Task { [weak self] in
+                guard let self = self else {
+                    continuation.finish()
+                    return
+                }
+
+                if let error = error {
+                    self.logger.error("SafeNetworkTransport: Receive error: \(error.localizedDescription)")
+                    continuation.finish(throwing: error)
+                    return
+                }
+
+                if let data = data, !data.isEmpty {
+                    continuation.yield(data)
+                }
+
+                if isComplete {
+                    continuation.finish()
+                } else if await self.isConnected {
+                    await self.startReceiving(continuation: continuation)
+                }
+            }
+        }
+    }
+}
+
 /// Manages a single MCP connection
 actor MCPConnectionManager {
     private let connectionID: UUID
     private let connection: NWConnection
     private let server: MCP.Server
-    private var transport: NetworkTransport
+    private let transport: SafeNetworkTransport
     private let parentManager: ServerNetworkManager
 
     init(connectionID: UUID, connection: NWConnection, parentManager: ServerNetworkManager) {
@@ -468,10 +613,10 @@ actor MCPConnectionManager {
         self.connection = connection
         self.parentManager = parentManager
 
-        self.transport = NetworkTransport(
+        // Use SafeNetworkTransport instead of SDK's NetworkTransport to avoid crash
+        self.transport = SafeNetworkTransport(
             connection: connection,
-            logger: nil,
-            bufferConfig: .unlimited
+            logger: nil
         )
 
         // Create the MCP server
