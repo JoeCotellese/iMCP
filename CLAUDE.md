@@ -24,7 +24,7 @@ Pontemac is a fork of iMCP. Target, scheme, and Swift identifiers keep the iMCP 
 
 ## Testing
 
-Automated tests cover the Reminders ReminderKit features and the Pontemac rebrand. Prerequisites: a reminder list named "iMCP Tests", and Reminders permission for the terminal that runs them.
+Automated tests cover the Reminders ReminderKit features and the Pontemac rebrand. Prerequisites: reminder lists named "iMCP Tests" and "iMCP Tests Other" (the second only for the section move test), and Reminders permission for the terminal that runs them.
 
 ```bash
 cd Packages/ReminderKitBridge
