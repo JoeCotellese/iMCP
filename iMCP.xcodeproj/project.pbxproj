@@ -72,6 +72,13 @@
 			);
 			target = F8C000042E9100A100000004 /* iMCPTests */;
 		};
+		F8C0000D2E9100A10000000D /* Exceptions for "CLI" folder in "iMCPTests" target */ = {
+			isa = PBXFileSystemSynchronizedBuildFileExceptionSet;
+			membershipExceptions = (
+				HTTPSession.swift,
+			);
+			target = F8C000042E9100A100000004 /* iMCPTests */;
+		};
 /* End PBXFileSystemSynchronizedBuildFileExceptionSet section */
 
 /* Begin PBXFileSystemSynchronizedRootGroup section */
@@ -86,6 +93,9 @@
 		};
 		F8F44EB72D5908D00075D79C /* CLI */ = {
 			isa = PBXFileSystemSynchronizedRootGroup;
+			exceptions = (
+				F8C0000D2E9100A10000000D /* Exceptions for "CLI" folder in "iMCPTests" target */,
+			);
 			path = CLI;
 			sourceTree = "<group>";
 		};

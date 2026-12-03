@@ -17,6 +17,7 @@ import class Foundation.FileManager
 import class Foundation.JSONDecoder
 import class Foundation.JSONSerialization
 import class Foundation.NSNull
+import struct Foundation.URLError
 
 var log = Logger(label: "me.mattt.iMCP.server") { StreamLogHandler.standardError(label: $0) }
 #if DEBUG
@@ -674,24 +675,23 @@ actor MCPService: Service {
 
 /// HTTP-based MCP service - discovers port via Bonjour TXT record
 actor HTTPMCPService: Service {
-    private var serverURL: URL
-    private let clientID = UUID().uuidString
+    private let session: HTTPSession
     private var isRunning = true
 
-    init(port: Int = 9847) {
-        self.serverURL = URL(string: "http://127.0.0.1:\(port)")!
+    /// - Parameter port: Read before every request attempt; the app binds the first free
+    ///   port from 9847 and can come back on a different one after a restart.
+    init(port: @escaping @Sendable () -> Int) {
+        let clientID = UUID().uuidString
+        self.session = HTTPSession(
+            clientID: clientID,
+            port: port,
+            send: { port, body in try await HTTPMCPService.post(body, port: port, clientID: clientID) },
+            log: { message in Task { await log.error("\(message)") } }
+        )
     }
 
     func run() async throws {
-        await log.info("Starting HTTP MCP client connecting to \(serverURL)")
-
-        // Check if HTTP server is available
-        guard await isHTTPServerAvailable() else {
-            await log.info("HTTP server not available, falling back to Bonjour")
-            throw HTTPServiceError.serverNotAvailable
-        }
-
-        await log.info("HTTP server available, using HTTP transport")
+        await log.info("Starting HTTP MCP client")
 
         // Main loop: read from stdin, send to server, write response to stdout
         let stdin = FileHandle.standardInput
@@ -716,73 +716,19 @@ actor HTTPMCPService: Service {
 
                 guard !messageData.isEmpty else { continue }
 
-                // Parse the request to extract the id (needed for error responses)
-                let requestId: Any? = {
-                    guard let json = try? JSONSerialization.jsonObject(with: Data(messageData)) as? [String: Any] else {
-                        return nil
-                    }
-                    return json["id"]
-                }()
-
-                // Per JSON-RPC 2.0, notifications (no id, or null id) must never
-                // receive a response. Send the message to the app for processing
-                // but don't forward anything back to stdout.
-                let isNotification = requestId == nil || requestId is NSNull
-
-                do {
-                    let response = try await sendRequest(Data(messageData))
-                    if isNotification { continue }
-                    // Skip empty responses (e.g. from suppressed notification replies)
-                    guard !response.isEmpty else { continue }
-                    var outputData = response
+                if var outputData = await session.handle(Data(messageData)) {
                     outputData.append(UInt8(ascii: "\n"))
                     stdout.write(outputData)
-                } catch {
-                    await log.error("HTTP request failed: \(error)")
-                    // Only send error responses for requests (which have an id).
-                    // Notifications (no id) must never receive a response per JSON-RPC 2.0.
-                    // Build the response via JSONSerialization to ensure correct
-                    // escaping of the id and a safe static message (error details
-                    // stay in logs — never echo them to the client).
-                    if let id = requestId, !(id is NSNull), !(id is Bool),
-                       (id is String || id is Int || id is Double) {
-                        let payload: [String: Any] = [
-                            "jsonrpc": "2.0",
-                            "error": ["code": -32603, "message": "HTTP error"],
-                            "id": id
-                        ]
-                        if let data = try? JSONSerialization.data(withJSONObject: payload, options: [.withoutEscapingSlashes]) {
-                            var outputData = data
-                            outputData.append(UInt8(ascii: "\n"))
-                            stdout.write(outputData)
-                        }
-                    }
                 }
             }
         }
     }
 
-    private func isHTTPServerAvailable() async -> Bool {
-        let url = serverURL.appendingPathComponent("health")
-        var request = URLRequest(url: url)
-        request.timeoutInterval = 2
-
-        do {
-            let (_, response) = try await URLSession.shared.data(for: request)
-            if let httpResponse = response as? HTTPURLResponse {
-                return httpResponse.statusCode == 200
-            }
-        } catch {
-            await log.debug("HTTP health check failed: \(error)")
-        }
-        return false
-    }
-
-    private func sendRequest(_ data: Data, approvalRetries: Int = 0) async throws -> Data {
-        let maxApprovalRetries = 30  // 30 retries * 2 seconds = 60 seconds max wait
-
-        let url = serverURL.appendingPathComponent("mcp")
-
+    /// Posts one message to the app's /mcp endpoint. Throws `HTTPSessionError.unreachable`
+    /// only when the connection was refused, so the request never reached the app and is
+    /// safe to retry.
+    private static func post(_ data: Data, port: Int, clientID: String) async throws -> HTTPReply {
+        let url = URL(string: "http://127.0.0.1:\(port)/mcp")!
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -790,29 +736,18 @@ actor HTTPMCPService: Service {
         request.httpBody = data
         request.timeoutInterval = 300  // 5 minutes for long-running tools
 
-        let (responseData, response) = try await URLSession.shared.data(for: request)
+        let responseData: Data
+        let response: URLResponse
+        do {
+            (responseData, response) = try await URLSession.shared.data(for: request)
+        } catch let error as URLError where error.code == .cannotConnectToHost {
+            throw HTTPSessionError.unreachable
+        }
 
         guard let httpResponse = response as? HTTPURLResponse else {
             throw HTTPServiceError.invalidResponse
         }
-
-        switch httpResponse.statusCode {
-        case 200:
-            return responseData
-        case 202:
-            // Pending approval - wait and retry with limit
-            if approvalRetries >= maxApprovalRetries {
-                await log.error("Connection approval timed out after \(maxApprovalRetries * 2) seconds")
-                throw HTTPServiceError.approvalTimeout
-            }
-            await log.info("Connection pending approval, waiting... (\(approvalRetries + 1)/\(maxApprovalRetries))")
-            try await Task.sleep(for: .seconds(2))
-            return try await sendRequest(data, approvalRetries: approvalRetries + 1)
-        case 401:
-            throw HTTPServiceError.unauthorized
-        default:
-            throw HTTPServiceError.serverError(httpResponse.statusCode)
-        }
+        return HTTPReply(status: httpResponse.statusCode, body: responseData)
     }
 
     func shutdown() async throws {
@@ -821,11 +756,7 @@ actor HTTPMCPService: Service {
 }
 
 enum HTTPServiceError: Swift.Error {
-    case serverNotAvailable
     case invalidResponse
-    case unauthorized
-    case serverError(Int)
-    case approvalTimeout
 }
 
 /// Transport configuration from app
@@ -869,10 +800,9 @@ actor ConfigBasedMCPService: Service {
 
         switch config.transport {
         case "http":
-            let port = config.httpPort ?? 9847
-            let service = HTTPMCPService(port: port)
+            let service = HTTPMCPService(port: { Self.currentHTTPPort(fallback: config.httpPort ?? 9847) })
             self.httpService = service
-            await log.info("Using HTTP transport on port \(port)")
+            await log.info("Using HTTP transport")
             try await service.run()
 
         case "bonjour":
@@ -908,6 +838,16 @@ actor ConfigBasedMCPService: Service {
             await log.error("Failed to read transport config: \(error)")
             throw ConfigError.invalidConfig(error)
         }
+    }
+
+    /// Re-reads the app's port from the transport config; keeps the last known port if the
+    /// file is missing or mid-write.
+    private static func currentHTTPPort(fallback: Int) -> Int {
+        guard let configURL = findConfigFile(),
+            let data = try? Data(contentsOf: configURL),
+            let config = try? JSONDecoder().decode(TransportConfig.self, from: data)
+        else { return fallback }
+        return config.httpPort ?? fallback
     }
 
     func shutdown() async throws {
