@@ -9,6 +9,8 @@ private actor FakeApp {
     enum Reply {
         case status(Int, String)
         case unreachable
+        /// Fails after the request may have reached the app, so it must not be resent.
+        case timedOut
     }
 
     private var scripts: [String: [Reply]]
@@ -35,6 +37,8 @@ private actor FakeApp {
             return HTTPReply(status: code, body: Data(text.utf8))
         case .unreachable:
             throw HTTPSessionError.unreachable
+        case .timedOut:
+            throw URLError(.timedOut)
         }
     }
 
@@ -62,7 +66,7 @@ private func makeSession(
         port: ports,
         send: { port, body in try await app.receive(port: port, body: body) },
         sleep: { _ in },
-        log: { _ in },
+        log: { _, _ in },
         reconnectAttempts: reconnectAttempts
     )
 }
@@ -158,6 +162,49 @@ private func errorID(_ data: Data?) -> String? {
 
         #expect(errorID(output) == #""call-7""#)
         #expect(await app.count("tools/call") == 3)
+    }
+
+    @Test func testFailedInitializeIsNotReplayedLater() async throws {
+        let app = FakeApp([
+            "initialize": [.status(401, "")],
+            "tools/call": [.status(401, "")],
+        ])
+        let session = makeSession(app)
+
+        _ = await session.handle(Data(initialize.utf8))
+        let output = await session.handle(Data(toolsCall.utf8))
+
+        #expect(errorID(output) == #""call-7""#)
+        #expect(await app.count("initialize") == 1)
+    }
+
+    @Test func testFailureAfterRequestMayHaveReachedAppSendsOnce() async throws {
+        let app = FakeApp(["tools/call": [.timedOut]])
+        let session = makeSession(app)
+
+        let output = await session.handle(Data(toolsCall.utf8))
+
+        #expect(errorID(output) == #""call-7""#)
+        #expect(await app.count("tools/call") == 1)
+    }
+
+    @Test func testFailsFastAfterExhaustedWaitUntilAppAnswersAgain() async throws {
+        let app = FakeApp([
+            "tools/call": [.unreachable, .unreachable, .unreachable, .unreachable, .status(200, toolResult)]
+        ])
+        let session = makeSession(app, reconnectAttempts: 3)
+
+        _ = await session.handle(Data(toolsCall.utf8))  // waits: 3 attempts
+        let second = await session.handle(Data(toolsCall.utf8))  // fails fast: 1 attempt
+        #expect(errorID(second) == #""call-7""#)
+        #expect(await app.count("tools/call") == 4)
+
+        let third = await session.handle(Data(toolsCall.utf8))  // app is back
+        #expect(text(third) == toolResult)
+        #expect(await app.count("tools/call") == 5)
+
+        let fourth = await session.handle(Data(toolsCall.utf8))  // waits again after recovery
+        #expect(text(fourth) == toolResult)
     }
 }
 

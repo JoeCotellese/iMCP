@@ -18,6 +18,7 @@ import class Foundation.JSONDecoder
 import class Foundation.JSONSerialization
 import class Foundation.NSNull
 import struct Foundation.URLError
+import struct Foundation.URLComponents
 
 var log = Logger(label: "me.mattt.iMCP.server") { StreamLogHandler.standardError(label: $0) }
 #if DEBUG
@@ -686,7 +687,15 @@ actor HTTPMCPService: Service {
             clientID: clientID,
             port: port,
             send: { port, body in try await HTTPMCPService.post(body, port: port, clientID: clientID) },
-            log: { message in Task { await log.error("\(message)") } }
+            log: { level, message in
+                Task {
+                    switch level {
+                    case .info: await log.info("\(message)")
+                    case .warning: await log.warning("\(message)")
+                    case .error: await log.error("\(message)")
+                    }
+                }
+            }
         )
     }
 
@@ -728,7 +737,12 @@ actor HTTPMCPService: Service {
     /// only when the connection was refused, so the request never reached the app and is
     /// safe to retry.
     private static func post(_ data: Data, port: Int, clientID: String) async throws -> HTTPReply {
-        let url = URL(string: "http://127.0.0.1:\(port)/mcp")!
+        var components = URLComponents()
+        components.scheme = "http"
+        components.host = "127.0.0.1"
+        components.port = port
+        components.path = "/mcp"
+        guard let url = components.url else { throw HTTPServiceError.invalidResponse }
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -800,9 +814,10 @@ actor ConfigBasedMCPService: Service {
 
         switch config.transport {
         case "http":
-            let service = HTTPMCPService(port: { Self.currentHTTPPort(fallback: config.httpPort ?? 9847) })
+            let port = config.httpPort ?? 9847
+            let service = HTTPMCPService(port: { Self.currentHTTPPort(fallback: port) })
             self.httpService = service
-            await log.info("Using HTTP transport")
+            await log.info("Using HTTP transport on port \(port) (re-read before each request)")
             try await service.run()
 
         case "bonjour":

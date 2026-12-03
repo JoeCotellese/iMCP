@@ -37,7 +37,10 @@ scripts/e2e-reminders.sh --self-test  # Checks the script's assertions without t
 xcodebuild test -project iMCP.xcodeproj -scheme iMCP -only-testing:iMCPTests   # Unit tests
 scripts/e2e-branding.sh               # Rebrand acceptance (make install first; launches iMCP.app and Pontemac)
 scripts/e2e-branding.sh --self-test   # Checks its assertions without a build
+scripts/e2e-session-recovery.py       # CLI survives app restarts and app-down starts (make install first; quits and relaunches Pontemac)
 ```
+
+`iMCPTests` also compiles `CLI/HTTPSession.swift` directly (the CLI's HTTP relay), through an exception set on the `CLI` folder, because `CLI/main.swift` has top-level code.
 
 The e2e script is the only level that exercises the app sandbox. `rkprobe` writes to the "iMCP Probes" and "iMCP Probes Grocery" lists and leaves its reminders there.
 
