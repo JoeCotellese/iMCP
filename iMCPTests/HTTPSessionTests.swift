@@ -1,0 +1,225 @@
+// ABOUTME: Unit tests for HTTPSession, pontemac-server's HTTP relay to the app (#51).
+// ABOUTME: A scripted fake app stands in for /mcp to pin initialize replay, reconnect and bounded-wait rules.
+
+import Foundation
+import Testing
+
+/// Scripted stand-in for the app's /mcp endpoint. Replies per JSON-RPC method, in order.
+private actor FakeApp {
+    enum Reply {
+        case status(Int, String)
+        case unreachable
+        /// Fails after the request may have reached the app, so it must not be resent.
+        case timedOut
+    }
+
+    private var scripts: [String: [Reply]]
+    private(set) var methods: [String] = []
+    private(set) var ports: [Int] = []
+
+    init(_ scripts: [String: [Reply]]) {
+        self.scripts = scripts
+    }
+
+    func receive(port: Int, body: Data) throws -> HTTPReply {
+        ports.append(port)
+        let method = Self.method(of: body)
+        methods.append(method)
+        guard var queue = scripts[method], !queue.isEmpty else {
+            Issue.record("unscripted request: \(method)")
+            return HTTPReply(status: 500, body: Data())
+        }
+        // The last reply repeats once the script runs out.
+        let reply = queue.count > 1 ? queue.removeFirst() : queue[0]
+        scripts[method] = queue
+        switch reply {
+        case .status(let code, let text):
+            return HTTPReply(status: code, body: Data(text.utf8))
+        case .unreachable:
+            throw HTTPSessionError.unreachable
+        case .timedOut:
+            throw URLError(.timedOut)
+        }
+    }
+
+    func count(_ method: String) -> Int {
+        methods.filter { $0 == method }.count
+    }
+
+    private static func method(of body: Data) -> String {
+        let json = try? JSONSerialization.jsonObject(with: body) as? [String: Any]
+        return json?["method"] as? String ?? "?"
+    }
+}
+
+private let initialize = #"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"inspector-cli","version":"0"}}}"#
+private let initialized = #"{"jsonrpc":"2.0","method":"notifications/initialized"}"#
+private let toolsCall = #"{"jsonrpc":"2.0","id":"call-7","method":"tools/call","params":{"name":"reminders_lists"}}"#
+private let initResult = #"{"jsonrpc":"2.0","id":1,"result":{"serverInfo":{"name":"Pontemac"}}}"#
+private let toolResult = #"{"jsonrpc":"2.0","id":"call-7","result":{"content":[]}}"#
+
+private func makeSession(
+    _ app: FakeApp, ports: @escaping @Sendable () -> Int = { 9847 }, reconnectAttempts: Int = 3
+) -> HTTPSession {
+    HTTPSession(
+        clientID: "test-client",
+        port: ports,
+        send: { port, body in try await app.receive(port: port, body: body) },
+        sleep: { _ in },
+        log: { _, _ in },
+        reconnectAttempts: reconnectAttempts
+    )
+}
+
+private func text(_ data: Data?) -> String? {
+    data.map { String(decoding: $0, as: UTF8.self) }
+}
+
+/// The id of a JSON-RPC error response, rendered as JSON text ("\"call-7\"", "1"), or nil if not an error.
+private func errorID(_ data: Data?) -> String? {
+    guard let data, let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+        json["error"] != nil, let id = json["id"],
+        let idData = try? JSONSerialization.data(withJSONObject: id, options: .fragmentsAllowed)
+    else { return nil }
+    return String(decoding: idData, as: UTF8.self)
+}
+
+@Suite struct HTTPSessionTests {
+    @Test func testReplaysInitializeAfterUnauthorizedAndReturnsOnlyTheToolResult() async throws {
+        let app = FakeApp([
+            "initialize": [.status(200, initResult)],
+            "notifications/initialized": [.status(200, "")],
+            "tools/call": [.status(401, ""), .status(200, toolResult)],
+        ])
+        let session = makeSession(app)
+
+        _ = await session.handle(Data(initialize.utf8))
+        _ = await session.handle(Data(initialized.utf8))
+        let output = await session.handle(Data(toolsCall.utf8))
+
+        #expect(text(output) == toolResult)
+        #expect(
+            await app.methods == [
+                "initialize", "notifications/initialized", "tools/call",
+                "initialize", "notifications/initialized", "tools/call",
+            ])
+    }
+
+    @Test func testReplaysAtMostOncePerRequest() async throws {
+        let app = FakeApp([
+            "initialize": [.status(200, initResult)],
+            "notifications/initialized": [.status(200, "")],
+            "tools/call": [.status(401, "")],
+        ])
+        let session = makeSession(app)
+
+        _ = await session.handle(Data(initialize.utf8))
+        _ = await session.handle(Data(initialized.utf8))
+        let output = await session.handle(Data(toolsCall.utf8))
+
+        #expect(errorID(output) == #""call-7""#)
+        #expect(await app.count("tools/call") == 2)
+        #expect(await app.count("initialize") == 2)
+    }
+
+    @Test func testDoesNotReplayWhenInitializeItselfIsUnauthorized() async throws {
+        let app = FakeApp(["initialize": [.status(401, "")]])
+        let session = makeSession(app)
+
+        let output = await session.handle(Data(initialize.utf8))
+
+        // Integer ids 0 and 1 bridge to Bool through NSNumber; they must still get an error response.
+        #expect(errorID(output) == "1")
+        #expect(await app.count("initialize") == 1)
+    }
+
+    @Test func testUnauthorizedWithoutStoredInitializePassesThrough() async throws {
+        let app = FakeApp(["tools/call": [.status(401, "")]])
+        let session = makeSession(app)
+
+        let output = await session.handle(Data(toolsCall.utf8))
+
+        #expect(errorID(output) == #""call-7""#)
+        #expect(await app.methods == ["tools/call"])
+    }
+
+    @Test func testRereadsPortOnEachReconnectAttempt() async throws {
+        let app = FakeApp(["tools/call": [.unreachable, .status(200, toolResult)]])
+        let ports = PortSequence([9847, 9848])
+        let session = makeSession(app, ports: { ports.next() })
+
+        let output = await session.handle(Data(toolsCall.utf8))
+
+        #expect(text(output) == toolResult)
+        #expect(await app.ports == [9847, 9848])
+    }
+
+    @Test func testWaitForUnreachableAppIsBoundedAndErrorKeepsRequestID() async throws {
+        let app = FakeApp(["tools/call": [.unreachable]])
+        let session = makeSession(app, reconnectAttempts: 3)
+
+        let output = await session.handle(Data(toolsCall.utf8))
+
+        #expect(errorID(output) == #""call-7""#)
+        #expect(await app.count("tools/call") == 3)
+    }
+
+    @Test func testFailedInitializeIsNotReplayedLater() async throws {
+        let app = FakeApp([
+            "initialize": [.status(401, "")],
+            "tools/call": [.status(401, "")],
+        ])
+        let session = makeSession(app)
+
+        _ = await session.handle(Data(initialize.utf8))
+        let output = await session.handle(Data(toolsCall.utf8))
+
+        #expect(errorID(output) == #""call-7""#)
+        #expect(await app.count("initialize") == 1)
+    }
+
+    @Test func testFailureAfterRequestMayHaveReachedAppSendsOnce() async throws {
+        let app = FakeApp(["tools/call": [.timedOut]])
+        let session = makeSession(app)
+
+        let output = await session.handle(Data(toolsCall.utf8))
+
+        #expect(errorID(output) == #""call-7""#)
+        #expect(await app.count("tools/call") == 1)
+    }
+
+    @Test func testFailsFastAfterExhaustedWaitUntilAppAnswersAgain() async throws {
+        let app = FakeApp([
+            "tools/call": [.unreachable, .unreachable, .unreachable, .unreachable, .status(200, toolResult)]
+        ])
+        let session = makeSession(app, reconnectAttempts: 3)
+
+        _ = await session.handle(Data(toolsCall.utf8))  // waits: 3 attempts
+        let second = await session.handle(Data(toolsCall.utf8))  // fails fast: 1 attempt
+        #expect(errorID(second) == #""call-7""#)
+        #expect(await app.count("tools/call") == 4)
+
+        let third = await session.handle(Data(toolsCall.utf8))  // app is back
+        #expect(text(third) == toolResult)
+        #expect(await app.count("tools/call") == 5)
+
+        let fourth = await session.handle(Data(toolsCall.utf8))  // waits again after recovery
+        #expect(text(fourth) == toolResult)
+    }
+}
+
+/// Hands out ports in order, repeating the last one.
+private final class PortSequence: @unchecked Sendable {
+    private let lock = NSLock()
+    private var ports: [Int]
+
+    init(_ ports: [Int]) {
+        self.ports = ports
+    }
+
+    func next() -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return ports.count > 1 ? ports.removeFirst() : ports[0]
+    }
+}
