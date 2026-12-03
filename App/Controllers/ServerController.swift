@@ -202,6 +202,7 @@ final class ServerController: ObservableObject {
     @Published var pendingClientName: String = ""
 
     private var activeApprovalDialogs: Set<String> = []
+    private var trustedConnectionNotices = TrustedConnectionNotices()
     private var pendingApprovals: [(String, () -> Void, () -> Void)] = []
     private var currentApprovalHandlers: (approve: () -> Void, deny: () -> Void)?
     private let approvalWindowController = ConnectionApprovalWindowController()
@@ -567,8 +568,10 @@ final class ServerController: ObservableObject {
             log.notice("Client \(clientID, privacy: .public) is already trusted, auto-approving")
             approve()
 
-            // Send notification for trusted connections
-            sendClientConnectionNotification(clientName: clientID)
+            // Send notification for trusted connections, once per client per app run (#54)
+            if trustedConnectionNotices.shouldNotify(clientName: clientID) {
+                sendClientConnectionNotification(clientName: clientID)
+            }
 
             return
         }
@@ -607,6 +610,9 @@ final class ServerController: ObservableObject {
                         }
                     }
                 }
+
+                // The user just approved this client, so a later trusted reconnect needn't announce it (#54)
+                self.trustedConnectionNotices.markSeen(clientName: clientID)
 
                 approve()
                 self.cleanupApprovalState()
