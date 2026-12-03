@@ -611,6 +611,9 @@ final class ServerController: ObservableObject {
                     }
                 }
 
+                // The user just approved this client, so a later trusted reconnect needn't announce it (#54)
+                self.trustedConnectionNotices.markSeen(clientName: clientID)
+
                 approve()
                 self.cleanupApprovalState()
                 self.handlePendingApprovals(for: clientID, approved: true)

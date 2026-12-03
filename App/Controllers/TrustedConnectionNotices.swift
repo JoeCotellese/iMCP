@@ -8,4 +8,9 @@ struct TrustedConnectionNotices {
     mutating func shouldNotify(clientName: String) -> Bool {
         notifiedClients.insert(clientName).inserted
     }
+
+    /// Records a client the user already saw this run (approved in the dialog), so its reconnects stay silent.
+    mutating func markSeen(clientName: String) {
+        notifiedClients.insert(clientName)
+    }
 }

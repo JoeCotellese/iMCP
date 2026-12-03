@@ -26,6 +26,13 @@ import Testing
         #expect(other)
     }
 
+    @Test func testClientApprovedInDialogDoesNotNotifyOnReconnect() {
+        var notices = TrustedConnectionNotices()
+        notices.markSeen(clientName: "claude-code")
+        let notified = notices.shouldNotify(clientName: "claude-code")
+        #expect(!notified)
+    }
+
     @Test func testAppRestartNotifiesAgain() {
         var firstRun = TrustedConnectionNotices()
         _ = firstRun.shouldNotify(clientName: "claude-code")

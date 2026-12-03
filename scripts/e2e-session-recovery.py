@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # ABOUTME: End-to-end acceptance test for #51: a long-lived pontemac-server keeps working across Pontemac restarts.
 # ABOUTME: Drives the installed app's CLI over stdio, quitting and relaunching Pontemac.app between requests.
-"""Usage: scripts/e2e-session-recovery.py [restart] [app_down_start]
+"""Usage: scripts/e2e-session-recovery.py [restart] [app_down_start] [request_while_down] [trusted_reconnect_silent]
 
 Runs against /Applications/Pontemac.app (make install first). Quits and
 relaunches Pontemac, and leaves it running at the end. Uses the read-only
@@ -16,6 +16,7 @@ import tempfile
 import threading
 import time
 import urllib.request
+from datetime import datetime, timedelta
 
 APP = "/Applications/Pontemac.app"
 CLI = f"{APP}/Contents/MacOS/pontemac-server"
@@ -56,10 +57,18 @@ def wait_until(predicate, seconds, what):
 def quit_app():
     subprocess.run(["osascript", "-e", 'quit app "Pontemac"'], check=False, capture_output=True)
     wait_until(lambda: not app_healthy(), 30, "Pontemac to quit")
+    # /health stops answering before the process exits; `open -a` on an exiting app fails.
+    wait_until(lambda: not app_running(), 30, "Pontemac process to exit")
+
+
+def app_running():
+    return subprocess.run(["pgrep", "-f", f"{APP}/Contents/MacOS/Pontemac$"], capture_output=True).returncode == 0
 
 
 def launch_app():
-    subprocess.run(["open", "-a", APP], check=True)
+    result = subprocess.run(["open", "-a", APP], capture_output=True, text=True)
+    if result.returncode != 0:
+        raise Failure(f"open -a failed ({result.returncode}): {result.stderr.strip()}")
     wait_until(app_healthy, 30, "Pontemac to serve /health")
 
 
@@ -203,10 +212,50 @@ def test_request_while_down():
         launch_app()
 
 
+def app_pid():
+    out = subprocess.run(["pgrep", "-f", f"{APP}/Contents/MacOS/Pontemac$"], capture_output=True, text=True).stdout.split()
+    if len(out) != 1:
+        raise Failure(f"expected one Pontemac process, found {out}")
+    return int(out[0])
+
+
+def count_log_lines(pid, since, phrase):
+    """Counts unified-log lines from Pontemac process `pid` since `since` that contain `phrase` (info level included)."""
+    out = subprocess.run(
+        ["/usr/bin/log", "show", "--info", "--start", since.strftime("%Y-%m-%d %H:%M:%S"),
+         "--predicate", f'processIdentifier == {pid} AND eventMessage CONTAINS "{phrase}"', "--style", "compact"],
+        capture_output=True, text=True, check=True,
+    ).stdout
+    return sum(1 for line in out.splitlines() if phrase in line)
+
+
+def test_trusted_reconnect_silent():
+    """#54: a trusted client connecting three times in one app run posts one "Client Connected" notification."""
+    quit_app()
+    since = datetime.now() - timedelta(seconds=1)
+    launch_app()
+    pid = app_pid()
+    for attempt in range(3):
+        cli = CLIProcess()
+        try:
+            cli.initialize()
+            cli.call_probe(f"tools/call on connection {attempt + 1}")
+        finally:
+            cli.close()
+    time.sleep(2)  # let the log catch up
+    approvals = count_log_lines(pid, since, f"Client {CLIENT_NAME} is already trusted")
+    notifications = count_log_lines(pid, since, f"Sent notification for client connection: {CLIENT_NAME}")
+    if approvals != 3:
+        raise Failure(f"expected 3 trusted auto-approvals, saw {approvals}")
+    if notifications != 1:
+        raise Failure(f"expected 1 Client Connected notification, saw {notifications}")
+
+
 TESTS = {
     "restart": test_restart,
     "app_down_start": test_app_down_start,
     "request_while_down": test_request_while_down,
+    "trusted_reconnect_silent": test_trusted_reconnect_silent,
 }
 
 
