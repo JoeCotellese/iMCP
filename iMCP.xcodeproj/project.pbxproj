@@ -67,6 +67,7 @@
 		F8C000032E9100A100000003 /* Exceptions for "App" folder in "iMCPTests" target */ = {
 			isa = PBXFileSystemSynchronizedBuildFileExceptionSet;
 			membershipExceptions = (
+				Controllers/TrustedConnectionNotices.swift,
 				Integrations/ClaudeDesktopConfigMerge.swift,
 				Views/MenuBarIcon.swift,
 			);
