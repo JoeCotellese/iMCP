@@ -86,12 +86,19 @@ class CLIProcess:
         self._write({"jsonrpc": "2.0", "method": method})
 
     def request(self, method, params=None, timeout=60):
+        request_id = self.send(method, params)
+        return self.receive(method, request_id, timeout)
+
+    def send(self, method, params=None):
         request_id = self.next_id
         self.next_id += 1
         message = {"jsonrpc": "2.0", "id": request_id, "method": method}
         if params is not None:
             message["params"] = params
         self._write(message)
+        return request_id
+
+    def receive(self, method, request_id, timeout=60):
         try:
             response = json.loads(self.lines.get(timeout=timeout))
         except queue.Empty:
@@ -101,10 +108,15 @@ class CLIProcess:
         return response
 
     def initialize(self):
-        response = self.request(
-            "initialize",
-            {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": CLIENT_NAME, "version": "0"}},
-        )
+        self.send_initialize()
+        self.finish_initialize()
+
+    def send_initialize(self):
+        params = {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": CLIENT_NAME, "version": "0"}}
+        self.pending_initialize = self.send("initialize", params)
+
+    def finish_initialize(self):
+        response = self.receive("initialize", self.pending_initialize)
         expect_result("initialize", response, self)
         self.notify("notifications/initialized")
 
@@ -172,7 +184,30 @@ def test_app_down_start():
         launch_app()
 
 
-TESTS = {"restart": test_restart, "app_down_start": test_app_down_start}
+def test_request_while_down():
+    """AC2: initialize sent while Pontemac is down waits, then succeeds once the app launches.
+
+    Real clients send initialize as soon as they spawn the CLI, so the request has to
+    survive refused connections rather than arrive after the app is already up.
+    """
+    quit_app()
+    cli = CLIProcess()
+    try:
+        cli.send_initialize()
+        time.sleep(3)
+        launch_app()
+        cli.finish_initialize()
+        cli.call_probe("tools/call after initialize sent while app was down")
+    finally:
+        cli.close()
+        launch_app()
+
+
+TESTS = {
+    "restart": test_restart,
+    "app_down_start": test_app_down_start,
+    "request_while_down": test_request_while_down,
+}
 
 
 def main(argv):
