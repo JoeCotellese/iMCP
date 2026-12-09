@@ -68,6 +68,7 @@
 			isa = PBXFileSystemSynchronizedBuildFileExceptionSet;
 			membershipExceptions = (
 				Controllers/TrustedConnectionNotices.swift,
+				Models/LaunchAtLogin.swift,
 				Integrations/ClaudeDesktopConfigMerge.swift,
 				Views/MenuBarIcon.swift,
 			);
