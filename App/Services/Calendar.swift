@@ -1,3 +1,6 @@
+// ABOUTME: MCP tools for Apple Calendar: list calendars; fetch, create, get, update and delete events.
+// ABOUTME: Reads and writes through EventKit; all-day argument rules live in AllDayEvent.
+
 import AppKit
 import CoreLocation
 import EventKit
@@ -58,6 +61,16 @@ private func eventToValue(_ event: EKEvent) -> Value {
         })
     }
 
+    return .object(dict)
+}
+
+/// Converts a saved event to its response, with a warning when the all-day flag did not save as requested
+private func savedEventToValue(_ event: EKEvent, requestedAllDay: Bool?) -> Value {
+    let value = eventToValue(event)
+    guard let warning = AllDayEvent.mismatchWarning(requested: requestedAllDay, saved: event.isAllDay),
+        case .object(var dict) = value
+    else { return value }
+    dict["warnings"] = .array([.string(warning)])
     return .object(dict)
 }
 
@@ -278,10 +291,10 @@ final class CalendarService: Service {
                 properties: [
                     "title": .string(),
                     "start": .string(
-                        format: .dateTime
+                        description: "ISO 8601 date and time with UTC offset; for all-day events use YYYY-MM-DD"
                     ),
                     "end": .string(
-                        format: .dateTime
+                        description: "Same format as start. For all-day events this is the last day, inclusive"
                     ),
                     "calendar": .string(
                         description: "Calendar to use (uses default if not specified)"
@@ -341,41 +354,20 @@ final class CalendarService: Service {
             event.title = title
 
             // Parse dates
-            guard case let .string(startDateStr) = arguments["start"],
-                let startDate = ISO8601DateFormatter.parseFlexibleISODate(startDateStr),
-                case let .string(endDateStr) = arguments["end"],
-                let endDate = ISO8601DateFormatter.parseFlexibleISODate(endDateStr)
+            let requestedAllDay = try AllDayEvent.flag(from: arguments["isAllDay"])
+            let allDay = requestedAllDay ?? false
+            guard let startDate = try AllDayEvent.date(from: arguments["start"], named: "start", allDay: allDay),
+                let endDate = try AllDayEvent.date(from: arguments["end"], named: "end", allDay: allDay)
             else {
                 throw NSError(
                     domain: "CalendarError", code: 2,
-                    userInfo: [
-                        NSLocalizedDescriptionKey:
-                            "Invalid start or end date format. Expected ISO 8601 format."
-                    ]
+                    userInfo: [NSLocalizedDescriptionKey: "Event start and end are required"]
                 )
             }
 
             // For all-day events, ensure we use local midnight
-            if case .bool(true) = arguments["isAllDay"] {
-                let calendar = Calendar.current
-                var startComponents = calendar.dateComponents(
-                    [.year, .month, .day], from: startDate)
-                startComponents.hour = 0
-                startComponents.minute = 0
-                startComponents.second = 0
-
-                var endComponents = calendar.dateComponents([.year, .month, .day], from: endDate)
-                endComponents.hour = 23
-                endComponents.minute = 59
-                endComponents.second = 59
-
-                event.startDate = calendar.date(from: startComponents)!
-                event.endDate = calendar.date(from: endComponents)!
-                event.isAllDay = true
-            } else {
-                event.startDate = startDate
-                event.endDate = endDate
-            }
+            let days = allDay ? AllDayEvent.wholeDays(from: startDate, to: endDate) : (startDate, endDate)
+            event.apply(.init(start: days.0, end: days.1, isAllDay: allDay))
 
             // Set calendar
             var calendar = self.eventStore.defaultCalendarForNewEvents
@@ -418,7 +410,7 @@ final class CalendarService: Service {
             // Save the event
             try self.eventStore.save(event, span: .thisEvent)
 
-            return eventToValue(event)
+            return savedEventToValue(event, requestedAllDay: requestedAllDay)
         }
 
         Tool(
@@ -478,12 +470,10 @@ final class CalendarService: Service {
                         description: "New title for the event"
                     ),
                     "start": .string(
-                        description: "New start date/time (ISO 8601 format)",
-                        format: .dateTime
+                        description: "New start: ISO 8601 date and time with UTC offset; for all-day events use YYYY-MM-DD"
                     ),
                     "end": .string(
-                        description: "New end date/time (ISO 8601 format)",
-                        format: .dateTime
+                        description: "New end, same format as start. For all-day events this is the last day, inclusive"
                     ),
                     "location": .string(
                         description: "New location for the event"
@@ -494,6 +484,9 @@ final class CalendarService: Service {
                     "url": .string(
                         description: "New URL for the event",
                         format: .uri
+                    ),
+                    "isAllDay": .boolean(
+                        description: "Change to an all-day event (true) or a timed one (false, which needs start and end)"
                     ),
                     "calendar": .string(
                         description: "Move event to a different calendar"
@@ -552,54 +545,37 @@ final class CalendarService: Service {
                 )
             }
 
-            // Update title if provided
-            if case let .string(title) = arguments["title"] {
-                event.title = title
+            // Check every argument before changing the event: the store may hand the same object to a later call,
+            // which would then save the leftovers of a rejected one.
+            // Leaving isAllDay out keeps the event's current value.
+            let requestedAllDay = try AllDayEvent.flag(from: arguments["isAllDay"])
+            let allDay = requestedAllDay ?? event.isAllDay
+            let timing = try AllDayEvent.updated(
+                stored: .init(start: event.startDate, end: event.endDate, isAllDay: event.isAllDay),
+                start: AllDayEvent.date(from: arguments["start"], named: "start", allDay: allDay),
+                end: AllDayEvent.date(from: arguments["end"], named: "end", allDay: allDay),
+                allDay: requestedAllDay
+            )
+            // Determine span for recurring events
+            let span: EKSpan
+            if case let .string(spanStr) = arguments["span"] {
+                span = EKSpan(spanStr)
+            } else {
+                span = .thisEvent
             }
 
-            // Update dates if provided, with validation
-            var newStart = event.startDate!
-            var newEnd = event.endDate!
-
-            if case let .string(startStr) = arguments["start"],
-                let parsedStart = ISO8601DateFormatter.parseFlexibleISODate(startStr)
-            {
-                newStart = parsedStart
-            }
-
-            if case let .string(endStr) = arguments["end"],
-                let parsedEnd = ISO8601DateFormatter.parseFlexibleISODate(endStr)
-            {
-                newEnd = parsedEnd
-            }
-
-            // Validate date consistency
-            if newEnd < newStart {
+            // EventKit saves a single occurrence changed to all-day with an extra day, whatever end it is given.
+            if timing.isAllDay, !event.isAllDay, event.hasRecurrenceRules, span == .thisEvent {
                 throw NSError(
-                    domain: "CalendarError", code: 5,
-                    userInfo: [NSLocalizedDescriptionKey: "End date must be after start date"]
+                    domain: "CalendarError", code: 9,
+                    userInfo: [
+                        NSLocalizedDescriptionKey:
+                            "One occurrence of a repeating event can't be changed to all-day. Use span futureEvents to change this and all later occurrences."
+                    ]
                 )
             }
 
-            event.startDate = newStart
-            event.endDate = newEnd
-
-            // Update location if provided
-            if case let .string(location) = arguments["location"] {
-                event.location = location
-            }
-
-            // Update notes if provided
-            if case let .string(notes) = arguments["notes"] {
-                event.notes = notes
-            }
-
-            // Update URL if provided
-            if case let .string(urlString) = arguments["url"] {
-                event.url = URL(string: urlString)
-            }
-
-            // Move to different calendar if provided
+            var targetCalendar: EKCalendar?
             if case let .string(calendarName) = arguments["calendar"] {
                 guard let matchingCalendar = self.eventStore.calendars(for: .event)
                     .first(where: { $0.title.lowercased() == calendarName.lowercased() })
@@ -617,7 +593,34 @@ final class CalendarService: Service {
                         userInfo: [NSLocalizedDescriptionKey: "Target calendar '\(matchingCalendar.title)' is read-only"]
                     )
                 }
-                event.calendar = matchingCalendar
+                targetCalendar = matchingCalendar
+            }
+
+            // Update title if provided
+            if case let .string(title) = arguments["title"] {
+                event.title = title
+            }
+
+            event.apply(timing)
+
+            // Update location if provided
+            if case let .string(location) = arguments["location"] {
+                event.location = location
+            }
+
+            // Update notes if provided
+            if case let .string(notes) = arguments["notes"] {
+                event.notes = notes
+            }
+
+            // Update URL if provided
+            if case let .string(urlString) = arguments["url"] {
+                event.url = URL(string: urlString)
+            }
+
+            // Move to different calendar if provided
+            if let targetCalendar {
+                event.calendar = targetCalendar
             }
 
             // Update availability if provided
@@ -633,17 +636,9 @@ final class CalendarService: Service {
                 }
             }
 
-            // Determine span for recurring events
-            let span: EKSpan
-            if case let .string(spanStr) = arguments["span"] {
-                span = EKSpan(spanStr)
-            } else {
-                span = .thisEvent
-            }
-
             try self.eventStore.save(event, span: span)
 
-            return eventToValue(event)
+            return savedEventToValue(event, requestedAllDay: requestedAllDay)
         }
 
         Tool(

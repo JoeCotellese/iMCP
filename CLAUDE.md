@@ -34,6 +34,9 @@ swift run rkprobe all   # Live ReminderKit probes, expect 10 PASS lines; re-run 
 scripts/e2e-reminders.sh              # End to end against the installed app (make install, then relaunch Pontemac first)
 scripts/e2e-reminders.sh --self-test  # Checks the script's assertions without touching Reminders
 
+scripts/e2e-calendar.sh               # All-day events end to end (needs an editable calendar named "iMCP Tests"; make install, then relaunch Pontemac first)
+scripts/e2e-calendar.sh --self-test   # Checks the script's assertions without touching Calendar
+
 xcodebuild test -project iMCP.xcodeproj -scheme iMCP -only-testing:iMCPTests   # Unit tests
 scripts/e2e-branding.sh               # Rebrand acceptance (make install first; launches iMCP.app and Pontemac)
 scripts/e2e-branding.sh --self-test   # Checks its assertions without a build
