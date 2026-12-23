@@ -19,8 +19,12 @@ private actor FakeTools: ToolProviding {
 private actor Approvals {
     private(set) var count = 0
     let answer: Bool
-    init(_ answer: Bool) { self.answer = answer }
-    func ask() -> Bool { count += 1; return answer }
+    let deniedClient: String?
+    init(_ answer: Bool, deniedClient: String?) {
+        self.answer = answer
+        self.deniedClient = deniedClient
+    }
+    func ask(_ client: String) -> Bool { count += 1; return answer && client != deniedClient }
 }
 
 private let local = ["Host": "127.0.0.1:9847"]
@@ -30,13 +34,13 @@ private struct Harness {
     let tools = FakeTools()
     let approvals: Approvals
 
-    init(approve: Bool = true, maximumSessions: Int = 100) async throws {
-        let approvals = Approvals(approve)
+    init(approve: Bool = true, deniedClient: String? = nil, maximumSessions: Int = 100) async throws {
+        let approvals = Approvals(approve, deniedClient: deniedClient)
         self.approvals = approvals
         endpoint = MCPEndpoint(
             factory: MCPServerFactory(
                 name: "Pontemac", version: "1", tools: tools,
-                approvals: ClientApprovalGate { _ in await approvals.ask() }),
+                approvals: ClientApprovalGate { await approvals.ask($0) }),
             maximumSessions: maximumSessions)
         try await endpoint.start()
     }
@@ -70,11 +74,11 @@ private struct Harness {
             headers: headers)
     }
 
-    func initialize(version: String = "2025-06-18") async throws -> Reply {
+    func initialize(version: String = "2025-06-18", client: String = "claude") async throws -> Reply {
         try await post([
             "jsonrpc": "2.0", "id": 0, "method": "initialize",
             "params": [
-                "protocolVersion": version, "capabilities": [:], "clientInfo": ["name": "claude", "version": "1"],
+                "protocolVersion": version, "capabilities": [:], "clientInfo": ["name": client, "version": "1"],
             ],
         ])
     }
@@ -159,6 +163,27 @@ private struct Reply {
             statuses.append(reply.status)
         }
         #expect(statuses == [404, 200, 200])
+    }
+
+    @Test func testRefusedInitializeTakesNoSessionFromOtherClients() async throws {
+        let app = try await Harness(deniedClient: "denied", maximumSessions: 2)
+        let id = try #require(try await app.initialize().sessionID)
+        for _ in 0..<3 { #expect(try await app.initialize(client: "denied").error != nil) }
+        let reply = try await app.post(
+            ["jsonrpc": "2.0", "id": 1, "method": "tools/list"],
+            headers: local.merging(["Mcp-Session-Id": id, "MCP-Protocol-Version": "2025-06-18"]) { $1 })
+        #expect(reply.status == 200)
+    }
+
+    @Test func testConcurrentClientsAtTheLimitEachReplaceAnIdleSession() async throws {
+        let app = try await Harness(maximumSessions: 2)
+        for _ in 0..<2 { _ = try await app.initialize() }
+        // Repeated, because the two requests must overlap in the endpoint.
+        for _ in 0..<20 {
+            async let first = app.initialize()
+            async let second = app.initialize()
+            #expect(try await [first.status, second.status] == [200, 200])
+        }
     }
 
     @Test func testDeniedClientReachesNoTool() async throws {

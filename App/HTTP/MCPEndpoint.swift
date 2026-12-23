@@ -89,16 +89,19 @@ actor MCPEndpoint {
         }
         // Clients leave without closing their session, so make room. A client whose session
         // is closed this way opens a new one: pontemac-server replays its initialize.
+        var evicted: Session?
         if sessions.count + pendingSessions >= maximumSessions,
             let idle = sessions.filter({ $0.value.inFlight == 0 }).min(by: { $0.value.lastUsed < $1.value.lastUsed })
         {
-            await close(idle.key)
+            evicted = sessions.removeValue(forKey: idle.key)
         }
         guard sessions.count + pendingSessions < maximumSessions else {
             return .error(statusCode: 503, .internalError("Too many sessions"))
         }
+        // Reserved before the first suspension, so another client can't take the freed slot.
         pendingSessions += 1
         defer { pendingSessions -= 1 }
+        await evicted?.server.stop()
 
         let transport = StatefulHTTPServerTransport()
         // pontemac-server opens no GET stream, so nothing could carry list changes here.
@@ -109,11 +112,11 @@ actor MCPEndpoint {
             return .error(statusCode: 500, .internalError("Server failed to start"))
         }
         let response = await transport.handleRequest(request)
-        // A refused initialize also streams its error under a session ID. The transport
-        // refuses later requests with that ID, and the reaper closes it.
+        // The stream starts before the user answers the approval dialog, so the session is
+        // stored now and closed again if the answer is a refusal.
         if let id = response.headers[HTTPHeaderName.sessionID], case .stream = response.body {
             sessions[id] = Session(server: server, transport: transport, lastUsed: Date(), inFlight: 1)
-            return tracked(response, session: id)
+            return tracked(response, session: id, closesOnError: true)
         }
         await server.stop()
         return response
@@ -126,8 +129,20 @@ actor MCPEndpoint {
         return message["method"] as? String == Initialize.name
     }
 
+    /// Whether a server-sent event carries a JSON-RPC error response.
+    private static func isError(_ event: Data) -> Bool {
+        event.split(separator: UInt8(ascii: "\n")).contains { line in
+            guard line.starts(with: Data("data:".utf8)) else { return false }
+            let message = try? JSONSerialization.jsonObject(with: Data(line.dropFirst(5))) as? [String: Any]
+            return message?["error"] != nil
+        }
+    }
+
     /// Marks the session's request as finished once the response, or its stream, ends.
-    private func tracked(_ response: HTTPResponse, session id: String) -> HTTPResponse {
+    /// - Parameter closesOnError: Closes the session if the stream carries an error, as for a refused `initialize`.
+    private func tracked(
+        _ response: HTTPResponse, session id: String, closesOnError: Bool = false
+    ) -> HTTPResponse {
         guard case .stream(let events) = response.body else {
             finished(id)
             return response
@@ -135,7 +150,11 @@ actor MCPEndpoint {
         let (forwarded, continuation) = AsyncThrowingStream<Data, any Error>.makeStream()
         let forwarding = Task {
             do {
-                for try await chunk in events { continuation.yield(chunk) }
+                for try await chunk in events {
+                    // Closed before the client reads the error, so its next request finds no session.
+                    if closesOnError, Self.isError(chunk) { await self.close(id) }
+                    continuation.yield(chunk)
+                }
                 continuation.finish()
             } catch {
                 continuation.finish(throwing: error)

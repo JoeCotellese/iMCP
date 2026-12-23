@@ -262,6 +262,34 @@ private func errorID(_ data: Data?) -> String? {
         #expect(await app.methods == ["initialize", "tools/call", "initialize", "initialize", "tools/call"])
     }
 
+    @Test func testDeniedReplayIsNotRetried() async throws {
+        let denied = #"{"jsonrpc":"2.0","id":1,"error":{"code":-32600,"message":"denied"}}"#
+        let app = FakeApp([
+            "initialize": [.session("one", versionedInitResult), .events([denied])],
+            "tools/call": [.status(404, ""), .status(400, "")],
+        ])
+        let session = makeSession(app)
+
+        _ = await session.handle(Data(initialize.utf8))
+        for _ in 0..<3 {
+            #expect(errorID(await session.handle(Data(toolsCall.utf8))) == #""call-7""#)
+        }
+        #expect(await app.methods == ["initialize", "tools/call", "initialize", "tools/call", "tools/call"])
+    }
+
+    @Test func testReplayToAnUnreachableAppIsRetriedOnTheNextRequest() async throws {
+        let app = FakeApp([
+            "initialize": [.session("one", versionedInitResult), .unreachable, .session("two", versionedInitResult)],
+            "tools/call": [.status(404, ""), .status(200, toolResult)],
+        ])
+        let session = makeSession(app, reconnectAttempts: 1)
+
+        _ = await session.handle(Data(initialize.utf8))
+        #expect(errorID(await session.handle(Data(toolsCall.utf8))) == #""call-7""#)
+        #expect(text(await session.handle(Data(toolsCall.utf8))) == toolResult)
+        #expect(await app.count("initialize") == 3)
+    }
+
     @Test func testStatelessRequestCarriesDescribingHeadersAndNoSession() async throws {
         let app = FakeApp(["initialize": [.session("one", versionedInitResult)], "tools/call": [.status(200, toolResult)]])
         let session = makeSession(app)
