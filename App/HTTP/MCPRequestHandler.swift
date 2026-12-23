@@ -334,38 +334,6 @@ actor MCPRequestHandler {
         return makeToolResult(id: id, content: [["type": "text", "text": "Tool not found or service not enabled: \(toolName)"]], isError: true)
     }
 
-    /// Convert raw dictionary arguments to Value dictionary
-    private func convertToValueDict(_ dict: [String: Any]) -> [String: Value] {
-        var result: [String: Value] = [:]
-        for (key, rawValue) in dict {
-            result[key] = convertToValue(rawValue)
-        }
-        return result
-    }
-
-    /// Convert a raw value to MCP.Value
-    private func convertToValue(_ rawValue: Any) -> Value {
-        switch rawValue {
-        case let string as String:
-            return .string(string)
-        case let int as Int:
-            return .int(int)
-        case let double as Double:
-            return .double(double)
-        case let bool as Bool:
-            return .bool(bool)
-        case let array as [Any]:
-            return .array(array.map { convertToValue($0) })
-        case let dict as [String: Any]:
-            return .object(convertToValueDict(dict))
-        case is NSNull:
-            return .null
-        default:
-            // Try to convert to string as fallback
-            return .string(String(describing: rawValue))
-        }
-    }
-
     /// Encode JSONSchema to a dictionary for JSON serialization
     private func encodeJSONSchema(_ schema: JSONSchema) -> [String: Any] {
         // Encode the schema to JSON and then decode as dictionary

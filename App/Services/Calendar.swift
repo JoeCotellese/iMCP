@@ -1,3 +1,6 @@
+// ABOUTME: MCP tools for Apple Calendar: list calendars; fetch, create, get, update and delete events.
+// ABOUTME: Reads and writes through EventKit; all-day argument rules live in AllDayEvent.
+
 import AppKit
 import CoreLocation
 import EventKit
@@ -58,6 +61,31 @@ private func eventToValue(_ event: EKEvent) -> Value {
         })
     }
 
+    return .object(dict)
+}
+
+/// Sets an event's dates and all-day flag together. The flag goes on last for all-day events and comes off
+/// first for timed ones, because an all-day EKEvent does not keep times of day.
+private func apply(allDay: Bool, start: Date, end: Date, to event: EKEvent) {
+    if allDay {
+        let days = AllDayEvent.wholeDays(from: start, to: end)
+        event.startDate = days.start
+        event.endDate = days.end
+        event.isAllDay = true
+    } else {
+        event.isAllDay = false
+        event.startDate = start
+        event.endDate = end
+    }
+}
+
+/// Converts a saved event to its response, with a warning when the all-day flag did not save as requested
+private func savedEventToValue(_ event: EKEvent, requestedAllDay: Bool?) -> Value {
+    let value = eventToValue(event)
+    guard let warning = AllDayEvent.mismatchWarning(requested: requestedAllDay, saved: event.isAllDay),
+        case .object(var dict) = value
+    else { return value }
+    dict["warnings"] = .array([.string(warning)])
     return .object(dict)
 }
 
@@ -356,26 +384,8 @@ final class CalendarService: Service {
             }
 
             // For all-day events, ensure we use local midnight
-            if case .bool(true) = arguments["isAllDay"] {
-                let calendar = Calendar.current
-                var startComponents = calendar.dateComponents(
-                    [.year, .month, .day], from: startDate)
-                startComponents.hour = 0
-                startComponents.minute = 0
-                startComponents.second = 0
-
-                var endComponents = calendar.dateComponents([.year, .month, .day], from: endDate)
-                endComponents.hour = 23
-                endComponents.minute = 59
-                endComponents.second = 59
-
-                event.startDate = calendar.date(from: startComponents)!
-                event.endDate = calendar.date(from: endComponents)!
-                event.isAllDay = true
-            } else {
-                event.startDate = startDate
-                event.endDate = endDate
-            }
+            let requestedAllDay = try AllDayEvent.flag(from: arguments["isAllDay"])
+            apply(allDay: requestedAllDay ?? false, start: startDate, end: endDate, to: event)
 
             // Set calendar
             var calendar = self.eventStore.defaultCalendarForNewEvents
@@ -418,7 +428,7 @@ final class CalendarService: Service {
             // Save the event
             try self.eventStore.save(event, span: .thisEvent)
 
-            return eventToValue(event)
+            return savedEventToValue(event, requestedAllDay: requestedAllDay)
         }
 
         Tool(
@@ -494,6 +504,9 @@ final class CalendarService: Service {
                     "url": .string(
                         description: "New URL for the event",
                         format: .uri
+                    ),
+                    "isAllDay": .boolean(
+                        description: "Change to an all-day event (true) or a timed one (false)"
                     ),
                     "calendar": .string(
                         description: "Move event to a different calendar"
@@ -581,8 +594,9 @@ final class CalendarService: Service {
                 )
             }
 
-            event.startDate = newStart
-            event.endDate = newEnd
+            // Leaving isAllDay out keeps the event's current value
+            let requestedAllDay = try AllDayEvent.flag(from: arguments["isAllDay"])
+            apply(allDay: requestedAllDay ?? event.isAllDay, start: newStart, end: newEnd, to: event)
 
             // Update location if provided
             if case let .string(location) = arguments["location"] {
@@ -643,7 +657,7 @@ final class CalendarService: Service {
 
             try self.eventStore.save(event, span: span)
 
-            return eventToValue(event)
+            return savedEventToValue(event, requestedAllDay: requestedAllDay)
         }
 
         Tool(
