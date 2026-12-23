@@ -5,6 +5,8 @@ import Foundation
 
 actor HTTPRelay {
     private struct InFlight {
+        /// Tells this request from a later one that reuses its JSON-RPC ID.
+        let token: UUID
         let task: Task<Void, Never>
         let isSubscription: Bool
     }
@@ -38,11 +40,12 @@ actor HTTPRelay {
             await forward(message)
             return
         }
+        let token = UUID()
         let task = Task {
             await self.forward(message)
-            self.inFlight[key] = nil
+            if self.inFlight[key]?.token == token { self.inFlight[key] = nil }
         }
-        inFlight[key] = InFlight(task: task, isSubscription: method == "subscriptions/listen")
+        inFlight[key] = InFlight(token: token, task: task, isSubscription: method == "subscriptions/listen")
     }
 
     /// Ends subscriptions and waits for the other requests, once the client closed its input.

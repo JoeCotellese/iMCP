@@ -27,8 +27,11 @@ actor HTTPMCPServer {
     /// The port the server successfully bound to (nil if not yet started)
     private(set) var boundPort: Int?
 
-    init(endpoint: MCPEndpoint) {
+    private let logger: Logging.Logger
+
+    init(endpoint: MCPEndpoint, logger: Logging.Logger = Logging.Logger(label: "me.mattt.iMCP.http")) {
         self.endpoint = endpoint
+        self.logger = logger
     }
 
     /// Start the HTTP server, trying successive ports if needed
@@ -52,25 +55,30 @@ actor HTTPMCPServer {
         // MCP endpoint
         for method in [HTTPTypes.HTTPRequest.Method.post, .get, .delete] {
             router.on("/mcp", method: method) { request, _ -> Response in
-                let body = request.body
-                guard let bodyBuffer = try? await body.collect(upTo: maxRequestBodySize) else {
-                    log.error("Failed to read request body")
-                    return Response(status: .badRequest)
-                }
-
                 // Hummingbird moves the Host header into the request's authority.
                 var fields = request.headers.map { ($0.name.rawName, $0.value) }
                 if let authority = request.head.authority {
                     fields.append((HTTPHeaderName.host, authority))
                 }
-                let response = await endpoint.handle(
-                    MCP.HTTPRequest(
-                        method: method.rawValue,
-                        headerFields: fields,
-                        body: bodyBuffer.readableBytes > 0 ? Data(buffer: bodyBuffer) : nil,
-                        path: request.uri.path
+                let headerFields = fields
+
+                // A client that leaves before its response cancels the request: a tool must not
+                // run once nobody waits for it, such as after a late approval.
+                let response = try await request.body.consumeWithCancellationOnInboundClose { body in
+                    guard let buffer = try? await body.collect(upTo: maxRequestBodySize) else {
+                        log.error("Failed to read request body")
+                        return MCP.HTTPResponse.error(
+                            statusCode: 400, .invalidRequest("Unreadable or oversized request body"))
+                    }
+                    return await endpoint.handle(
+                        MCP.HTTPRequest(
+                            method: method.rawValue,
+                            headerFields: headerFields,
+                            body: buffer.readableBytes > 0 ? Data(buffer: buffer) : nil,
+                            path: request.uri.path
+                        )
                     )
-                )
+                }
                 return Self.makeResponse(response)
             }
         }
@@ -93,7 +101,7 @@ actor HTTPMCPServer {
                     serverName: Bundle.main.name ?? "Pontemac"
                 ),
                 onServerRunning: { _ in bindOutcome.yield(true) },
-                logger: Logging.Logger(label: "me.mattt.iMCP.http")
+                logger: logger
             )
 
             // Start the server in a task
@@ -156,6 +164,8 @@ actor HTTPMCPServer {
         for (name, value) in response.headers {
             if let fieldName = HTTPField.Name(name) { headers[fieldName] = value }
         }
+        // Watching for a client that leaves uses up the connection, so tell clients not to reuse it.
+        headers[.connection] = "close"
         let status = HTTPTypes.HTTPResponse.Status(code: response.statusCode)
 
         switch response.body {

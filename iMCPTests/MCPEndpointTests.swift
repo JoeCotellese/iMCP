@@ -30,13 +30,14 @@ private struct Harness {
     let tools = FakeTools()
     let approvals: Approvals
 
-    init(approve: Bool = true) async throws {
+    init(approve: Bool = true, maximumSessions: Int = 100) async throws {
         let approvals = Approvals(approve)
         self.approvals = approvals
         endpoint = MCPEndpoint(
             factory: MCPServerFactory(
                 name: "Pontemac", version: "1", tools: tools,
-                approvals: ClientApprovalGate { _ in await approvals.ask() }))
+                approvals: ClientApprovalGate { _ in await approvals.ask() }),
+            maximumSessions: maximumSessions)
         try await endpoint.start()
     }
 
@@ -144,6 +145,20 @@ private struct Reply {
             ["jsonrpc": "2.0", "id": 1, "method": "tools/list"],
             headers: local.merging(["Mcp-Session-Id": "gone"]) { $1 })
         #expect(reply.status == 404)
+    }
+
+    @Test func testNewSessionReplacesTheLongestIdleOneAtTheLimit() async throws {
+        let app = try await Harness(maximumSessions: 2)
+        var ids: [String] = []
+        for _ in 0..<3 { ids.append(try #require(try await app.initialize().sessionID)) }
+        var statuses: [Int] = []
+        for id in ids {
+            let reply = try await app.post(
+                ["jsonrpc": "2.0", "id": 1, "method": "tools/list"],
+                headers: local.merging(["Mcp-Session-Id": id, "MCP-Protocol-Version": "2025-06-18"]) { $1 })
+            statuses.append(reply.status)
+        }
+        #expect(statuses == [404, 200, 200])
     }
 
     @Test func testDeniedClientReachesNoTool() async throws {

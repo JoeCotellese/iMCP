@@ -67,4 +67,15 @@ private final class Clock: @unchecked Sendable {
         _ = await gate.isApproved(client)
         #expect(await user.questions.count == 2)
     }
+
+    @Test func testRetriesDoNotExtendADenial() async {
+        let user = User(answer: false)
+        let clock = Clock()
+        let gate = ClientApprovalGate(idleTimeout: 60, now: { clock.now }) { await user.ask($0) }
+        for _ in 0..<3 {
+            _ = await gate.isApproved(client)
+            clock.advance(40)
+        }
+        #expect(await user.questions.count == 2)
+    }
 }

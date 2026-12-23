@@ -64,6 +64,8 @@ actor HTTPSession {
     private var initializedNotification: Data?
     private var sessionID: String?
     private var negotiatedVersion: String?
+    /// The app lost the session and no replay has succeeded yet.
+    private var needsReplay = false
     /// Set when a wait for the app ran out; later requests try once instead of waiting
     /// again, until the app answers.
     private var appUnreachable = false
@@ -134,19 +136,36 @@ actor HTTPSession {
 
     private func sendRecoveringSession(_ message: Data, method: String?) async throws -> Data {
         if method == "initialize" {
-            return try await openSession(message)
+            initializeMessage = nil
+            needsReplay = false
+            let response = try await openSession(message)
+            // Stored only when a session opened, so a denied initialize is never replayed.
+            if Self.isResult(response) { initializeMessage = message }
+            return response
         }
+        if needsReplay { try await replayInitialize() }
         do {
             return try await postInSession(message)
         } catch HTTPSessionError.unauthorized {
-            guard let initializeMessage else { throw HTTPSessionError.unauthorized }
+            guard initializeMessage != nil else { throw HTTPSessionError.unauthorized }
             log(.warning, "Session lost, replaying initialize")
-            _ = try await openSession(initializeMessage)
-            if let initializedNotification {
-                _ = try await postInSession(initializedNotification)
-            }
+            needsReplay = true
+            try await replayInitialize()
             return try await postInSession(message)
         }
+    }
+
+    /// Opens a session again with the client's own `initialize`. Until that succeeds,
+    /// `needsReplay` stays set, so the next request tries again.
+    private func replayInitialize() async throws {
+        guard let initializeMessage else { throw HTTPSessionError.unauthorized }
+        guard Self.isResult(try await openSession(initializeMessage)) else {
+            throw HTTPSessionError.unauthorized
+        }
+        if let initializedNotification {
+            _ = try await postInSession(initializedNotification)
+        }
+        needsReplay = false
     }
 
     /// Sends `initialize` and keeps what the app needs to see on later messages.
@@ -155,15 +174,16 @@ actor HTTPSession {
         negotiatedVersion = nil
         let reply = try await exchange(message, headers: [:])
         let json = try? JSONSerialization.jsonObject(with: reply.body) as? [String: Any]
-        // A denied client gets a JSON-RPC error, which must not be replayed later.
         if let result = json?["result"] as? [String: Any] {
-            initializeMessage = message
             sessionID = reply.sessionID
             negotiatedVersion = result["protocolVersion"] as? String
-        } else {
-            initializeMessage = nil
         }
         return reply.body
+    }
+
+    /// Whether a JSON-RPC response is a result rather than an error.
+    private static func isResult(_ response: Data) -> Bool {
+        (try? JSONSerialization.jsonObject(with: response) as? [String: Any])?["result"] != nil
     }
 
     private func postInSession(_ message: Data) async throws -> Data {

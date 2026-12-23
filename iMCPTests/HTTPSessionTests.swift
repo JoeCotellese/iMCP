@@ -247,6 +247,21 @@ private func errorID(_ data: Data?) -> String? {
         #expect(await app.count("initialize") == 1)
     }
 
+    @Test func testFailedReplayIsRetriedOnTheNextRequest() async throws {
+        let app = FakeApp([
+            "initialize": [
+                .session("one", versionedInitResult), .status(503, ""), .session("two", versionedInitResult),
+            ],
+            "tools/call": [.status(404, ""), .status(200, toolResult)],
+        ])
+        let session = makeSession(app)
+
+        _ = await session.handle(Data(initialize.utf8))
+        #expect(errorID(await session.handle(Data(toolsCall.utf8))) == #""call-7""#)
+        #expect(text(await session.handle(Data(toolsCall.utf8))) == toolResult)
+        #expect(await app.methods == ["initialize", "tools/call", "initialize", "initialize", "tools/call"])
+    }
+
     @Test func testStatelessRequestCarriesDescribingHeadersAndNoSession() async throws {
         let app = FakeApp(["initialize": [.session("one", versionedInitResult)], "tools/call": [.status(200, toolResult)]])
         let session = makeSession(app)

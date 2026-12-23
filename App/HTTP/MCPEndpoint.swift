@@ -13,10 +13,10 @@ actor MCPEndpoint {
         var inFlight = 0
     }
 
-    private static let maximumSessions = 100
     private static let idleTimeout: TimeInterval = 30 * 60
 
     private let factory: MCPServerFactory
+    private let maximumSessions: Int
     private let origins = OriginValidator.localhost()
     private let stateless = StatelessHTTPServerTransport()
     private var statelessServer: Server?
@@ -25,8 +25,9 @@ actor MCPEndpoint {
     private var pendingSessions = 0
     private var reaper: Task<Void, Never>?
 
-    init(factory: MCPServerFactory) {
+    init(factory: MCPServerFactory, maximumSessions: Int = 100) {
         self.factory = factory
+        self.maximumSessions = maximumSessions
     }
 
     func start() async throws {
@@ -86,7 +87,14 @@ actor MCPEndpoint {
         guard request.method == "POST", Self.isInitialize(request.body) else {
             return .error(statusCode: 400, .invalidRequest("Missing Mcp-Session-Id; send initialize first"))
         }
-        guard sessions.count + pendingSessions < Self.maximumSessions else {
+        // Clients leave without closing their session, so make room. A client whose session
+        // is closed this way opens a new one: pontemac-server replays its initialize.
+        if sessions.count + pendingSessions >= maximumSessions,
+            let idle = sessions.filter({ $0.value.inFlight == 0 }).min(by: { $0.value.lastUsed < $1.value.lastUsed })
+        {
+            await close(idle.key)
+        }
+        guard sessions.count + pendingSessions < maximumSessions else {
             return .error(statusCode: 503, .internalError("Too many sessions"))
         }
         pendingSessions += 1

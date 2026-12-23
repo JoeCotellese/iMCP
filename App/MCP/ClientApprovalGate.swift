@@ -6,8 +6,8 @@ import Foundation
 /// Decides once per client connection whether it may use Pontemac.
 ///
 /// MCP 2026-07-28 has no session, so the admission check runs on every request. This gate
-/// asks the user on the first one and reuses the answer until the client has been idle
-/// for `idleTimeout`.
+/// asks the user on the first one and reuses the answer. An approval lasts until the client
+/// has been idle for `idleTimeout`; a denial lasts that long however often the client retries.
 actor ClientApprovalGate {
     /// One client as the user sees it, on one connection. `connection` separates two runs
     /// of a client with the same name.
@@ -45,7 +45,7 @@ actor ClientApprovalGate {
         decisions = decisions.filter { time.timeIntervalSince($0.value.lastUsed) <= idleTimeout }
 
         if let decision = decisions[client] {
-            decisions[client]?.lastUsed = time
+            if decision.isApproved { decisions[client]?.lastUsed = time }
             return decision.isApproved
         }
         if let question = pending[client] {

@@ -44,7 +44,7 @@ scripts/e2e-protocol.py               # MCP 2026-07-28 and the older handshake, 
 scripts/e2e-session-recovery.py       # CLI survives app restarts and app-down starts (make install first; quits and relaunches Pontemac)
 ```
 
-`iMCPTests` also compiles `CLI/HTTPSession.swift` and `CLI/HTTPRelay.swift` directly (the CLI's HTTP relay), through an exception set on the `CLI` folder, because `CLI/main.swift` has top-level code. From `App/` it compiles `HTTP/MCPEndpoint.swift` and most of `MCP/`, and tests them with fake tools.
+`iMCPTests` also compiles `CLI/HTTPSession.swift` and `CLI/HTTPRelay.swift` directly (the CLI's HTTP relay), through an exception set on the `CLI` folder, because `CLI/main.swift` has top-level code. From `App/` it compiles `HTTP/MCPEndpoint.swift`, `HTTP/HTTPServer.swift` and most of `MCP/`, and tests them with fake tools. `HTTPServerTests` opens a real localhost port, the first free one from 9847.
 
 The e2e script is the only level that exercises the app sandbox. `rkprobe` writes to the "iMCP Probes" and "iMCP Probes Grocery" lists and leaves its reminders there.
 
