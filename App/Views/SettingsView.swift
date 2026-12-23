@@ -1,3 +1,7 @@
+// ABOUTME: Settings window with Services and General panes.
+// ABOUTME: General holds startup (Launch at Login), transport, and trusted clients.
+
+import ServiceManagement
 import SwiftUI
 
 struct SettingsView: View {
@@ -63,6 +67,7 @@ struct GeneralSettingsView: View {
     @State private var showingResetAlert = false
     @State private var showingRestartAlert = false
     @State private var selectedClients = Set<String>()
+    @StateObject private var launchAtLogin = LaunchAtLogin()
 
     private var trustedClients: [String] {
         serverController.getTrustedClients()
@@ -70,6 +75,44 @@ struct GeneralSettingsView: View {
 
     var body: some View {
         Form {
+            Section {
+                VStack(alignment: .leading, spacing: 12) {
+                    HStack {
+                        Text("Startup")
+                            .font(.headline)
+                        Spacer()
+                    }
+                }
+                .padding(.bottom, 4)
+
+                Toggle(
+                    "Launch at Login",
+                    isOn: Binding(
+                        get: { launchAtLogin.isEnabled },
+                        set: { launchAtLogin.setEnabled($0) }
+                    )
+                )
+                .accessibilityIdentifier("launchAtLoginToggle")
+
+                if launchAtLogin.needsApproval {
+                    HStack {
+                        Text("Allow Pontemac in Login Items to finish turning this on.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Button("Open Login Items") {
+                            SMAppService.openSystemSettingsLoginItems()
+                        }
+                    }
+                }
+
+                if let errorMessage = launchAtLogin.errorMessage {
+                    Text(errorMessage)
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                }
+            }
+
             Section {
                 VStack(alignment: .leading, spacing: 12) {
                     HStack {
@@ -157,6 +200,12 @@ struct GeneralSettingsView: View {
             }
         }
         .formStyle(.grouped)
+        .onAppear { launchAtLogin.refresh() }
+        .onReceive(
+            NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)
+        ) { _ in
+            launchAtLogin.refresh()
+        }
         .alert("Remove All Trusted Clients", isPresented: $showingResetAlert) {
             Button("Cancel", role: .cancel) {}
             Button("Remove All", role: .destructive) {
