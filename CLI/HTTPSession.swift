@@ -155,11 +155,18 @@ actor HTTPSession {
         }
     }
 
-    /// Opens a session again with the client's own `initialize`. Until that succeeds,
-    /// `needsReplay` stays set, so the next request tries again.
+    /// Opens a session again with the client's own `initialize`. When the app can't answer,
+    /// `needsReplay` stays set, so the next request tries again. When the app refuses, as after
+    /// a denied approval, the client has to send `initialize` itself.
     private func replayInitialize() async throws {
         guard let initializeMessage else { throw HTTPSessionError.unauthorized }
-        guard Self.isResult(try await openSession(initializeMessage)) else {
+        let response = try await openSession(initializeMessage)
+        guard Self.isResult(response) else {
+            if Self.isError(response) {
+                log(.warning, "The app refused the replayed initialize; not replaying it again")
+                self.initializeMessage = nil
+                needsReplay = false
+            }
             throw HTTPSessionError.unauthorized
         }
         if let initializedNotification {
@@ -184,6 +191,10 @@ actor HTTPSession {
     /// Whether a JSON-RPC response is a result rather than an error.
     private static func isResult(_ response: Data) -> Bool {
         (try? JSONSerialization.jsonObject(with: response) as? [String: Any])?["result"] != nil
+    }
+
+    private static func isError(_ response: Data) -> Bool {
+        (try? JSONSerialization.jsonObject(with: response) as? [String: Any])?["error"] != nil
     }
 
     private func postInSession(_ message: Data) async throws -> Data {

@@ -65,7 +65,7 @@ actor HTTPMCPServer {
                 // A client that leaves before its response cancels the request: a tool must not
                 // run once nobody waits for it, such as after a late approval.
                 let response = try await request.body.consumeWithCancellationOnInboundClose { body in
-                    guard let buffer = try? await body.collect(upTo: maxRequestBodySize) else {
+                    guard let buffer = try? await Self.collect(body) else {
                         log.error("Failed to read request body")
                         return MCP.HTTPResponse.error(
                             statusCode: 400, .invalidRequest("Unreadable or oversized request body"))
@@ -156,6 +156,25 @@ actor HTTPMCPServer {
         await endpoint.stop()
 
         log.notice("HTTP MCP server stopped")
+    }
+
+    /// Reads a request body to its end. Returns nil if it is larger than `maxRequestBodySize`.
+    ///
+    /// The rest of an oversized body is discarded rather than left unread: reading stops for
+    /// good once the request is answered, and a client that sends its whole body before it
+    /// reads would then wait forever.
+    private static func collect(_ body: RequestBody) async throws -> ByteBuffer? {
+        var collected = ByteBuffer()
+        var isOversized = false
+        for try await var part in body where !isOversized {
+            if collected.readableBytes + part.readableBytes > maxRequestBodySize {
+                isOversized = true
+                collected = ByteBuffer()
+            } else {
+                collected.writeBuffer(&part)
+            }
+        }
+        return isOversized ? nil : collected
     }
 
     /// Converts the SDK's response, streaming server-sent events as they are produced

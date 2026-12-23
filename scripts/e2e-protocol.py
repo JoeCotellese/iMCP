@@ -118,6 +118,17 @@ def test_foreign_host_and_origin():
         check(status == want, f"{extra or 'local request'}: expected {want}, got {status}")
 
 
+def test_oversized_body_is_answered():
+    # http.client sends the whole body before it reads (#65).
+    with open(CONFIG) as f:
+        port = json.load(f)["httpPort"]
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=15)
+    connection.request("POST", "/mcp", b"x" * (40 << 20), {"Content-Type": "application/json"})
+    status = connection.getresponse().status
+    connection.close()
+    check(status == 400, f"expected 400, got {status}")
+
+
 def run(test):
     try:
         test()
