@@ -207,11 +207,21 @@ final class ServerController: ObservableObject {
     private var currentApprovalHandlers: (approve: () -> Void, deny: () -> Void)?
     private let approvalWindowController = ConnectionApprovalWindowController()
 
-    private let networkManager = ServerNetworkManager()
+    // MARK: - MCP Server
+    private let toolCatalog = ServiceToolCatalog()
+    private lazy var serverFactory = MCPServerFactory(
+        name: Bundle.main.name ?? "Pontemac",
+        version: Bundle.main.shortVersionString ?? "unknown",
+        tools: toolCatalog,
+        approvals: ClientApprovalGate { [weak self] clientName in
+            await self?.requestApproval(clientName: clientName) ?? false
+        }
+    )
+    private lazy var networkManager = ServerNetworkManager(factory: serverFactory)
 
     // MARK: - HTTP Transport
     private var httpServer: HTTPMCPServer?
-    private var httpRequestHandler: MCPRequestHandler?
+    private var httpEndpoint: MCPEndpoint?
 
     // MARK: - Transport Config File
     private static let configDirectory = FileManager.default.urls(
@@ -327,8 +337,8 @@ final class ServerController: ObservableObject {
 
     init() {
         Task {
-            // Set initial bindings before starting the server, using own @AppStorage values
-            await networkManager.updateServiceBindings(self.currentServiceBindings)
+            // Set the enabled services before starting the server, using own @AppStorage values
+            await toolCatalog.setEnabledServices(self.enabledServiceIDs(in: self.currentServiceBindings))
 
             if self.useHTTPTransport {
                 // Start HTTP transport
@@ -340,41 +350,25 @@ final class ServerController: ObservableObject {
             }
 
             self.updateServerStatus("Running")
+        }
+    }
 
-            await networkManager.setConnectionApprovalHandler {
-                [weak self] connectionID, clientInfo in
-                guard let self = self else {
-                    return false
-                }
+    /// Asks the user whether a client may connect. Trusted clients are approved without a dialog.
+    private func requestApproval(clientName: String) async -> Bool {
+        log.debug("Approval requested for client \(clientName, privacy: .public)")
 
-                log.debug("ServerManager: Approval handler called for client \(clientInfo.name, privacy: .public)")
-
-                // Create a continuation to wait for the user's response
-                return await withCheckedContinuation { continuation in
-                    let lock = NSLock()
-                    var hasResumed = false
-
-                    let resumeOnce = { (value: Bool) in
-                        lock.lock()
-                        defer { lock.unlock() }
-                        guard !hasResumed else { return }
-                        hasResumed = true
-                        continuation.resume(returning: value)
-                    }
-
-                    Task { @MainActor in
-                        self.showConnectionApprovalAlert(
-                            clientID: clientInfo.name,
-                            approve: {
-                                resumeOnce(true)
-                            },
-                            deny: {
-                                resumeOnce(false)
-                            }
-                        )
-                    }
-                }
+        return await withCheckedContinuation { continuation in
+            var hasResumed = false
+            let resumeOnce = { (value: Bool) in
+                guard !hasResumed else { return }
+                hasResumed = true
+                continuation.resume(returning: value)
             }
+            showConnectionApprovalAlert(
+                clientID: clientName,
+                approve: { resumeOnce(true) },
+                deny: { resumeOnce(false) }
+            )
         }
     }
 
@@ -411,47 +405,11 @@ final class ServerController: ObservableObject {
     private func startHTTPTransport() async {
         log.info("Starting HTTP transport")
 
-        // Create request handler
-        let handler = MCPRequestHandler()
-        self.httpRequestHandler = handler
-
-        // Set up approval handler for HTTP clients
-        await handler.setApprovalHandler { [weak self] clientID, clientInfo in
-            guard let self = self else { return false }
-
-            log.debug("HTTP: Approval handler called for client \(clientInfo.name, privacy: .public)")
-
-            return await withCheckedContinuation { continuation in
-                let lock = NSLock()
-                var hasResumed = false
-
-                let resumeOnce = { (value: Bool) in
-                    lock.lock()
-                    defer { lock.unlock() }
-                    guard !hasResumed else { return }
-                    hasResumed = true
-                    continuation.resume(returning: value)
-                }
-
-                Task { @MainActor in
-                    self.showConnectionApprovalAlert(
-                        clientID: clientInfo.name,
-                        approve: {
-                            resumeOnce(true)
-                        },
-                        deny: {
-                            resumeOnce(false)
-                        }
-                    )
-                }
-            }
-        }
-
-        // Update service bindings for HTTP handler
-        await handler.updateServiceBindings(self.currentServiceBindingsAsBool)
+        let endpoint = MCPEndpoint(factory: serverFactory)
+        self.httpEndpoint = endpoint
 
         // Create and start HTTP server
-        let server = HTTPMCPServer(requestHandler: handler)
+        let server = HTTPMCPServer(endpoint: endpoint)
         self.httpServer = server
 
         do {
@@ -468,7 +426,7 @@ final class ServerController: ObservableObject {
         } catch {
             log.error("Failed to start HTTP transport: \(error)")
             httpServer = nil
-            httpRequestHandler = nil
+            httpEndpoint = nil
             updateServerStatus("Failed: \(error.localizedDescription)")
         }
     }
@@ -477,29 +435,29 @@ final class ServerController: ObservableObject {
         if let server = httpServer {
             await server.stop()
             httpServer = nil
-            httpRequestHandler = nil
+            httpEndpoint = nil
             log.notice("HTTP transport stopped")
         }
     }
 
-    /// Service bindings as Bool dictionary for HTTP handler
-    private var currentServiceBindingsAsBool: [String: Bool] {
-        Dictionary(
-            uniqueKeysWithValues: computedServiceConfigs.map {
-                ($0.id, $0.binding.wrappedValue)
-            }
-        )
+    private func enabledServiceIDs(in bindings: [String: Binding<Bool>]) -> Set<String> {
+        Set(bindings.filter { $0.value.wrappedValue }.keys)
     }
 
     func updateServiceBindings(_ bindings: [String: Binding<Bool>]) async {
         // This function is still called by ContentView's onChange when user toggles services.
-        // It ensures ServerNetworkManager is updated and clients are notified.
-        await networkManager.updateServiceBindings(bindings)
+        // It ensures the tool catalog is updated and clients are notified.
+        if await toolCatalog.setEnabledServices(enabledServiceIDs(in: bindings)) {
+            await notifyToolListChanged()
+        }
+    }
 
-        // Also update HTTP handler if active
-        if let handler = httpRequestHandler {
-            let boolBindings = Dictionary(uniqueKeysWithValues: bindings.map { ($0.key, $0.value.wrappedValue) })
-            await handler.updateServiceBindings(boolBindings)
+    private func notifyToolListChanged() async {
+        await networkManager.notifyToolListChanged()
+        do {
+            try await httpEndpoint?.toolListChanged()
+        } catch {
+            log.error("Failed to notify HTTP clients of tool list change: \(error)")
         }
     }
 
@@ -522,11 +480,9 @@ final class ServerController: ObservableObject {
     }
 
     func setEnabled(_ enabled: Bool) async {
-        await networkManager.setEnabled(enabled)
-
-        // Also update HTTP handler if active
-        if let handler = httpRequestHandler {
-            await handler.setEnabled(enabled)
+        if await toolCatalog.setEnabled(enabled) {
+            log.info("Pontemac enabled state changed to: \(enabled)")
+            await notifyToolListChanged()
         }
 
         updateServerStatus(enabled ? "Running" : "Disabled")
@@ -638,55 +594,29 @@ final class ServerController: ObservableObject {
 actor MCPConnectionManager {
     private let connectionID: UUID
     private let connection: NWConnection
-    private let server: MCP.Server
-    private var transport: NetworkTransport
+    private var server: MCP.Server?
+    private let factory: MCPServerFactory
     private let parentManager: ServerNetworkManager
 
-    init(connectionID: UUID, connection: NWConnection, parentManager: ServerNetworkManager) {
+    init(
+        connectionID: UUID, connection: NWConnection, factory: MCPServerFactory,
+        parentManager: ServerNetworkManager
+    ) {
         self.connectionID = connectionID
         self.connection = connection
+        self.factory = factory
         self.parentManager = parentManager
-
-        self.transport = NetworkTransport(
-            connection: connection,
-            logger: nil,
-            bufferConfig: .unlimited
-        )
-
-        // Create the MCP server
-        self.server = MCP.Server(
-            name: Bundle.main.name ?? "Pontemac",
-            version: Bundle.main.shortVersionString ?? "unknown",
-            capabilities: MCP.Server.Capabilities(
-                tools: .init(listChanged: true)
-            )
-        )
     }
 
-    func start(approvalHandler: @escaping (MCP.Client.Info) async -> Bool) async throws {
+    func start() async throws {
         do {
             log.notice("Starting MCP server for connection: \(self.connectionID, privacy: .public)")
-            try await server.start(transport: transport) { [weak self] clientInfo, capabilities in
-                guard let self = self else { throw MCPError.connectionClosed }
-
-                log.info("Received initialize request from client: \(clientInfo.name, privacy: .public)")
-
-                // Request user approval
-                let approved = await approvalHandler(clientInfo)
-                log.info(
-                    "Approval result for connection \(connectionID, privacy: .public): \(approved ? "Approved" : "Denied", privacy: .public)"
-                )
-
-                if !approved {
-                    await self.parentManager.removeConnection(self.connectionID)
-                    throw MCPError.connectionClosed
-                }
-            }
-
+            let server = await factory.makeServer(connection: connectionID.uuidString)
+            self.server = server
+            try await server.start(
+                transport: NetworkTransport(connection: connection, maximumMessageLength: .max)
+            )
             log.notice("MCP Server started successfully for connection: \(self.connectionID, privacy: .public)")
-
-            // Register handlers after successful approval
-            await registerHandlers()
 
             // Monitor connection health
             await startHealthMonitoring()
@@ -694,10 +624,6 @@ actor MCPConnectionManager {
             log.error("Failed to start MCP server: \(error.localizedDescription)")
             throw error
         }
-    }
-
-    private func registerHandlers() async {
-        await parentManager.registerHandlers(for: server, connectionID: connectionID)
     }
 
     private func startHealthMonitoring() async {
@@ -730,12 +656,12 @@ actor MCPConnectionManager {
     func notifyToolListChanged() async {
         do {
             log.info("Notifying client that tool list changed")
-            try await server.notify(ToolListChangedNotification.message())
+            try await server?.notify(ToolListChangedNotification.message())
         } catch {
             log.error("Failed to notify client of tool list change: \(error)")
 
             // If the error is related to connection issues, clean up the connection
-            if let nwError = error as? NWError,
+            if case MCPError.transportError(let underlying) = error, let nwError = underlying as? NWError,
                 nwError.errorCode == 57 || nwError.errorCode == 54
             {
                 log.debug("Connection appears to be closed")
@@ -745,7 +671,7 @@ actor MCPConnectionManager {
     }
 
     func stop() async {
-        await server.stop()
+        await server?.stop()
         connection.cancel()
     }
 }
@@ -868,20 +794,15 @@ actor NetworkDiscoveryManager {
 
 actor ServerNetworkManager {
     private var isRunningState: Bool = false
-    private var isEnabledState: Bool = true
     private var discoveryManager: NetworkDiscoveryManager?
     private var connections: [UUID: MCPConnectionManager] = [:]
     private var connectionTasks: [UUID: Task<Void, Never>] = [:]
     private var pendingConnections: [UUID: String] = [:]
 
-    typealias ConnectionApprovalHandler = @Sendable (UUID, MCP.Client.Info) async -> Bool
-    private var connectionApprovalHandler: ConnectionApprovalHandler?
+    private let factory: MCPServerFactory
 
-    // Use ServiceRegistry for services
-    private let services = ServiceRegistry.services
-    private var serviceBindings: [String: Binding<Bool>] = [:]
-
-    init() {
+    init(factory: MCPServerFactory) {
+        self.factory = factory
         do {
             self.discoveryManager = try NetworkDiscoveryManager(
                 serviceType: serviceType,
@@ -899,11 +820,6 @@ actor ServerNetworkManager {
     /// Set the HTTP port to advertise via Bonjour TXT record
     func setHTTPPort(_ port: Int) async {
         await discoveryManager?.setHTTPPort(port)
-    }
-
-    func setConnectionApprovalHandler(_ handler: @escaping ConnectionApprovalHandler) {
-        log.debug("Setting connection approval handler")
-        self.connectionApprovalHandler = handler
     }
 
     func start() async {
@@ -1057,6 +973,7 @@ actor ServerNetworkManager {
         let connectionManager = MCPConnectionManager(
             connectionID: connectionID,
             connection: connection,
+            factory: factory,
             parentManager: self
         )
 
@@ -1073,17 +990,7 @@ actor ServerNetworkManager {
             }
 
             do {
-                // Set up the connection approval handler
-                guard let approvalHandler = self.connectionApprovalHandler else {
-                    log.error("No connection approval handler set, rejecting connection")
-                    await removeConnection(connectionID)
-                    return
-                }
-
-                // Start the MCP server with our approval handler
-                try await connectionManager.start { clientInfo in
-                    await approvalHandler(connectionID, clientInfo)
-                }
+                try await connectionManager.start()
 
                 log.notice("Connection \(connectionID, privacy: .public) successfully established")
             } catch {
@@ -1114,165 +1021,10 @@ actor ServerNetworkManager {
         }
     }
 
-    func registerHandlers(for server: MCP.Server, connectionID: UUID) async {
-        // Register prompts/list handler
-        await server.withMethodHandler(ListPrompts.self) { _ in
-            log.debug("Handling ListPrompts request for \(connectionID, privacy: .public)")
-            return ListPrompts.Result(prompts: [])
-        }
-
-        // Register the resources/list handler
-        await server.withMethodHandler(ListResources.self) { _ in
-            log.debug("Handling ListResources request for \(connectionID, privacy: .public)")
-            return ListResources.Result(resources: [])
-        }
-
-        // Register tools/list handler
-        await server.withMethodHandler(ListTools.self) { [weak self] _ in
-            guard let self = self else {
-                return ListTools.Result(tools: [])
-            }
-
-            log.debug("Handling ListTools request for \(connectionID, privacy: .public)")
-
-            var tools: [MCP.Tool] = []
-            if await self.isEnabledState {
-                for service in await self.services {
-                    let serviceId = String(describing: type(of: service))
-
-                    // Get the binding value in an actor-safe way
-                    if let isServiceEnabled = await self.serviceBindings[serviceId]?.wrappedValue,
-                        isServiceEnabled
-                    {
-                        for tool in service.tools {
-                            log.debug("Adding tool: \(tool.name, privacy: .public)")
-                            tools.append(
-                                .init(
-                                    name: tool.name,
-                                    description: tool.description,
-                                    inputSchema: try Value(tool.inputSchema),
-                                    annotations: tool.annotations
-                                )
-                            )
-                        }
-                    }
-                }
-            }
-
-            log.info("Returning \(tools.count, privacy: .public) available tools for \(connectionID, privacy: .public)")
-            return ListTools.Result(tools: tools)
-        }
-
-        // Register tools/call handler
-        await server.withMethodHandler(CallTool.self) { [weak self] params in
-            guard let self = self else {
-                return CallTool.Result(
-                    content: [.text(text: "Server unavailable", annotations: nil, _meta: nil)],
-                    isError: true
-                )
-            }
-
-            log.notice("Tool call received from \(connectionID, privacy: .public): \(params.name, privacy: .public)")
-
-            guard await self.isEnabledState else {
-                log.notice("Tool call rejected: Pontemac is disabled")
-                return CallTool.Result(
-                    content: [.text(text: "Pontemac is currently disabled. Please enable it to use tools.", annotations: nil, _meta: nil)],
-                    isError: true
-                )
-            }
-
-            for service in await self.services {
-                let serviceId = String(describing: type(of: service))
-
-                // Get the binding value in an actor-safe way
-                if let isServiceEnabled = await self.serviceBindings[serviceId]?.wrappedValue,
-                    isServiceEnabled
-                {
-                    do {
-                        guard
-                            let value = try await service.call(
-                                tool: params.name,
-                                with: params.arguments ?? [:]
-                            )
-                        else {
-                            continue
-                        }
-
-                        log.notice("Tool \(params.name, privacy: .public) executed successfully for \(connectionID, privacy: .public)")
-                        switch value {
-                        case .data(let mimeType?, let data) where mimeType.hasPrefix("audio/"):
-                            return CallTool.Result(
-                                content: [
-                                    .audio(
-                                        data: data.base64EncodedString(),
-                                        mimeType: mimeType,
-                                        annotations: nil,
-                                        _meta: nil
-                                    )
-                                ], isError: false)
-                        case .data(let mimeType?, let data) where mimeType.hasPrefix("image/"):
-                            return CallTool.Result(
-                                content: [
-                                    .image(
-                                        data: data.base64EncodedString(),
-                                        mimeType: mimeType,
-                                        annotations: nil,
-                                        _meta: nil
-                                    )
-                                ], isError: false)
-                        default:
-                            let encoder = JSONEncoder()
-                            encoder.userInfo[Ontology.DateTime.timeZoneOverrideKey] =
-                                TimeZone.current
-                            encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
-
-                            let data = try encoder.encode(value)
-                            let text = String(data: data, encoding: .utf8)!
-
-                            return CallTool.Result(content: [.text(text: text, annotations: nil, _meta: nil)], isError: false)
-                        }
-                    } catch {
-                        log.error(
-                            "Error executing tool \(params.name, privacy: .public): \(error.localizedDescription, privacy: .public)")
-                        return CallTool.Result(content: [.text(text: "Error: \(error)", annotations: nil, _meta: nil)], isError: true)
-                    }
-                }
-            }
-
-            log.error("Tool not found or service not enabled: \(params.name, privacy: .public)")
-            return CallTool.Result(
-                content: [.text(text: "Tool not found or service not enabled: \(params.name)", annotations: nil, _meta: nil)],
-                isError: true
-            )
-        }
-    }
-
-    // Update the enabled state and notify clients
-    func setEnabled(_ enabled: Bool) async {
-        // Only do something if the state actually changes
-        guard isEnabledState != enabled else { return }
-
-        isEnabledState = enabled
-        log.info("Pontemac enabled state changed to: \(enabled)")
-
-        // Notify all connected clients that the tool list has changed
+    /// Notify all connected clients that the tool list has changed
+    func notifyToolListChanged() async {
         for (_, connectionManager) in connections {
-            Task {
-                await connectionManager.notifyToolListChanged()
-            }
-        }
-    }
-
-    // Update service bindings
-    func updateServiceBindings(_ newBindings: [String: Binding<Bool>]) async {
-        self.serviceBindings = newBindings
-
-        // Notify clients that tool availability may have changed
-        Task {
-            for (_, connectionManager) in connections {
-                await connectionManager.notifyToolListChanged()
-            }
+            await connectionManager.notifyToolListChanged()
         }
     }
 }

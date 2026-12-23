@@ -71,6 +71,10 @@
 				"Extensions/EKEvent+Timing.swift",
 				"Extensions/Foundation+Extensions.swift",
 				HTTP/ArgumentConversion.swift,
+				HTTP/MCPEndpoint.swift,
+				MCP/ClientApprovalGate.swift,
+				MCP/MCPServerFactory.swift,
+				MCP/ToolResultContent.swift,
 				Models/AllDayEvent.swift,
 				Models/LaunchAtLogin.swift,
 				Integrations/ClaudeDesktopConfigMerge.swift,
@@ -81,6 +85,7 @@
 		F8C0000D2E9100A10000000D /* Exceptions for "CLI" folder in "iMCPTests" target */ = {
 			isa = PBXFileSystemSynchronizedBuildFileExceptionSet;
 			membershipExceptions = (
+				HTTPRelay.swift,
 				HTTPSession.swift,
 			);
 			target = F8C000042E9100A100000004 /* iMCPTests */;
@@ -760,8 +765,8 @@
 			isa = XCRemoteSwiftPackageReference;
 			repositoryURL = "https://github.com/modelcontextprotocol/swift-sdk";
 			requirement = {
-				kind = upToNextMinorVersion;
-				minimumVersion = 0.12.0;
+				kind = upToNextMajorVersion;
+				minimumVersion = 1.0.0;
 			};
 		};
 		F8D8C48C2DCE0E6800369E5C /* XCRemoteSwiftPackageReference "JSONSchema" */ = {
