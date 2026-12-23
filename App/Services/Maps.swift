@@ -570,7 +570,7 @@ final class MapsService: NSObject, Service {
                     }
 
                     continuation.resume(
-                        returning: .data(mimeType: "image/png", pngData)
+                        returning: .dataURL(mimeType: "image/png", pngData)
                     )
                 }
             }

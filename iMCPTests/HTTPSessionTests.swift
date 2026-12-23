@@ -8,6 +8,8 @@ import Testing
 private actor FakeApp {
     enum Reply {
         case status(Int, String)
+        case session(String, String)
+        case events([String])
         case unreachable
         /// Fails after the request may have reached the app, so it must not be resent.
         case timedOut
@@ -16,14 +18,16 @@ private actor FakeApp {
     private var scripts: [String: [Reply]]
     private(set) var methods: [String] = []
     private(set) var ports: [Int] = []
+    private(set) var headers: [[String: String]] = []
 
     init(_ scripts: [String: [Reply]]) {
         self.scripts = scripts
     }
 
-    func receive(port: Int, body: Data) throws -> HTTPReply {
+    func receive(port: Int, post: HTTPPost) throws -> HTTPReply {
         ports.append(port)
-        let method = Self.method(of: body)
+        headers.append(post.headers)
+        let method = Self.method(of: post.body)
         methods.append(method)
         guard var queue = scripts[method], !queue.isEmpty else {
             Issue.record("unscripted request: \(method)")
@@ -35,6 +39,14 @@ private actor FakeApp {
         switch reply {
         case .status(let code, let text):
             return HTTPReply(status: code, body: Data(text.utf8))
+        case .session(let id, let text):
+            return HTTPReply(status: 200, body: Data(text.utf8), sessionID: id)
+        case .events(let texts):
+            let events = AsyncThrowingStream<Data, any Swift.Error> { continuation in
+                for text in texts { continuation.yield(Data(text.utf8)) }
+                continuation.finish()
+            }
+            return HTTPReply(status: 200, body: Data(), events: events)
         case .unreachable:
             throw HTTPSessionError.unreachable
         case .timedOut:
@@ -59,14 +71,16 @@ private let initResult = #"{"jsonrpc":"2.0","id":1,"result":{"serverInfo":{"name
 private let toolResult = #"{"jsonrpc":"2.0","id":"call-7","result":{"content":[]}}"#
 
 private func makeSession(
-    _ app: FakeApp, ports: @escaping @Sendable () -> Int = { 9847 }, reconnectAttempts: Int = 3
+    _ app: FakeApp, ports: @escaping @Sendable () -> Int = { 9847 }, reconnectAttempts: Int = 3,
+    emit: @escaping HTTPSession.Emit = { _ in }
 ) -> HTTPSession {
     HTTPSession(
         clientID: "test-client",
         port: ports,
-        send: { port, body in try await app.receive(port: port, body: body) },
+        send: { port, post in try await app.receive(port: port, post: post) },
         sleep: { _ in },
         log: { _, _ in },
+        emit: emit,
         reconnectAttempts: reconnectAttempts
     )
 }
@@ -206,6 +220,114 @@ private func errorID(_ data: Data?) -> String? {
         let fourth = await session.handle(Data(toolsCall.utf8))  // waits again after recovery
         #expect(text(fourth) == toolResult)
     }
+
+    @Test func testSendsSessionAndVersionAfterInitializeAndReplaysOnNotFound() async throws {
+        let app = FakeApp([
+            "initialize": [.session("one", versionedInitResult), .session("two", versionedInitResult)],
+            "tools/call": [.status(404, ""), .status(200, toolResult)],
+        ])
+        let session = makeSession(app)
+
+        _ = await session.handle(Data(initialize.utf8))
+        let output = await session.handle(Data(toolsCall.utf8))
+
+        #expect(text(output) == toolResult)
+        let first = ["Mcp-Session-Id": "one", "MCP-Protocol-Version": "2025-06-18"]
+        let second = ["Mcp-Session-Id": "two", "MCP-Protocol-Version": "2025-06-18"]
+        #expect(await app.headers.map(lowercasedKeys) == [[:], first, [:], second].map(lowercasedKeys))
+    }
+
+    @Test func testDeniedInitializeReturnsTheErrorAndIsNotReplayed() async throws {
+        let denied = #"{"jsonrpc":"2.0","id":1,"error":{"code":-32600,"message":"denied"}}"#
+        let app = FakeApp(["initialize": [.events([denied])], "tools/call": [.status(401, "")]])
+        let session = makeSession(app)
+
+        #expect(text(await session.handle(Data(initialize.utf8))) == denied)
+        _ = await session.handle(Data(toolsCall.utf8))
+        #expect(await app.count("initialize") == 1)
+    }
+
+    @Test func testFailedReplayIsRetriedOnTheNextRequest() async throws {
+        let app = FakeApp([
+            "initialize": [
+                .session("one", versionedInitResult), .status(503, ""), .session("two", versionedInitResult),
+            ],
+            "tools/call": [.status(404, ""), .status(200, toolResult)],
+        ])
+        let session = makeSession(app)
+
+        _ = await session.handle(Data(initialize.utf8))
+        #expect(errorID(await session.handle(Data(toolsCall.utf8))) == #""call-7""#)
+        #expect(text(await session.handle(Data(toolsCall.utf8))) == toolResult)
+        #expect(await app.methods == ["initialize", "tools/call", "initialize", "initialize", "tools/call"])
+    }
+
+    @Test func testStatelessRequestCarriesDescribingHeadersAndNoSession() async throws {
+        let app = FakeApp(["initialize": [.session("one", versionedInitResult)], "tools/call": [.status(200, toolResult)]])
+        let session = makeSession(app)
+
+        _ = await session.handle(Data(initialize.utf8))
+        _ = await session.handle(Data(statelessCall(name: "café").utf8))
+
+        let expected = [
+            "MCP-Protocol-Version": "2026-07-28", "Mcp-Method": "tools/call", "Mcp-Name": "=?base64?Y2Fmw6k=?=",
+        ]
+        #expect(await app.headers.last.map(lowercasedKeys) == lowercasedKeys(expected))
+    }
+
+    @Test func testStatelessNotFoundPassesTheAppErrorOnWithoutReplaying() async throws {
+        let error = #"{"jsonrpc":"2.0","id":null,"error":{"code":-32601,"message":"Method not found"}}"#
+        let app = FakeApp(["tools/call": [.status(404, error)]])
+        let session = makeSession(app)
+
+        let output = await session.handle(Data(statelessCall(name: "x").utf8))
+
+        #expect(errorID(output) == "0")
+        #expect(errorCode(output) == -32601)
+        #expect(await app.methods == ["tools/call"])
+    }
+
+    @Test func testAcceptedNotificationIsSentOnce() async throws {
+        let app = FakeApp(["notifications/initialized": [.status(202, "")]])
+        let output = await makeSession(app).handle(Data(initialized.utf8))
+        #expect(output == nil)
+        #expect(await app.count("notifications/initialized") == 1)
+    }
+
+    @Test func testEventStreamEmitsNotificationsThenReturnsTheResponse() async throws {
+        let progress = #"{"jsonrpc":"2.0","method":"notifications/progress"}"#
+        let app = FakeApp(["tools/call": [.events([progress, toolResult])]])
+        let emitted = Lines()
+        let session = makeSession(app, emit: { await emitted.append($0) })
+
+        #expect(text(await session.handle(Data(toolsCall.utf8))) == toolResult)
+        #expect(await emitted.lines == [progress])
+    }
+
+    @Test func testEventStreamWithoutResponseIsAnError() async throws {
+        let app = FakeApp(["tools/call": [.events([])]])
+        #expect(errorID(await makeSession(app).handle(Data(toolsCall.utf8))) == #""call-7""#)
+    }
+}
+
+private let versionedInitResult = #"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-06-18"}}"#
+
+private func statelessCall(name: String) -> String {
+    #"{"jsonrpc":"2.0","id":0,"method":"tools/call","params":{"name":"\#(name)","_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28"}}}"#
+}
+
+private func lowercasedKeys(_ headers: [String: String]) -> [String: String] {
+    Dictionary(uniqueKeysWithValues: headers.map { ($0.key.lowercased(), $0.value) })
+}
+
+private func errorCode(_ data: Data?) -> Int? {
+    let json = data.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+    return (json?["error"] as? [String: Any])?["code"] as? Int
+}
+
+private actor Lines {
+    private(set) var lines: [String] = []
+    func append(_ data: Data) { lines.append(String(decoding: data, as: UTF8.self)) }
 }
 
 /// Hands out ports in order, repeating the last one.

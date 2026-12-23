@@ -23,6 +23,7 @@
 		F8D7C31A2DCBD32100A4775F /* MCP in Frameworks */ = {isa = PBXBuildFile; productRef = F8D7C3192DCBD32100A4775F /* MCP */; };
 		F8D8C48E2DCE0E6800369E5C /* JSONSchema in Frameworks */ = {isa = PBXBuildFile; productRef = F8D8C48D2DCE0E6800369E5C /* JSONSchema */; };
 		F8F1D2F82D6F9E0C00F6323D /* MCP in Frameworks */ = {isa = PBXBuildFile; productRef = F8F44E9C2D5903F70075D79C /* MCP */; };
+		F8C0000F2E9100A10000000F /* Hummingbird in Frameworks */ = {isa = PBXBuildFile; productRef = F8C0000E2E9100A10000000E /* Hummingbird */; };
 		F8C0000C2E9100A10000000C /* MCP in Frameworks */ = {isa = PBXBuildFile; productRef = F8C0000B2E9100A10000000B /* MCP */; };
 /* End PBXBuildFile section */
 
@@ -70,7 +71,14 @@
 				Controllers/TrustedConnectionNotices.swift,
 				"Extensions/EKEvent+Timing.swift",
 				"Extensions/Foundation+Extensions.swift",
+				"Extensions/Logger+Extensions.swift",
+				"Extensions/Bundle+Extensions.swift",
 				HTTP/ArgumentConversion.swift,
+				HTTP/HTTPServer.swift,
+				HTTP/MCPEndpoint.swift,
+				MCP/ClientApprovalGate.swift,
+				MCP/MCPServerFactory.swift,
+				MCP/ToolResultContent.swift,
 				Models/AllDayEvent.swift,
 				Models/LaunchAtLogin.swift,
 				Integrations/ClaudeDesktopConfigMerge.swift,
@@ -81,6 +89,7 @@
 		F8C0000D2E9100A10000000D /* Exceptions for "CLI" folder in "iMCPTests" target */ = {
 			isa = PBXFileSystemSynchronizedBuildFileExceptionSet;
 			membershipExceptions = (
+				HTTPRelay.swift,
 				HTTPSession.swift,
 			);
 			target = F8C000042E9100A100000004 /* iMCPTests */;
@@ -147,6 +156,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				F8C0000C2E9100A10000000C /* MCP in Frameworks */,
+				F8C0000F2E9100A10000000F /* Hummingbird in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -255,6 +265,7 @@
 			name = iMCPTests;
 			packageProductDependencies = (
 				F8C0000B2E9100A10000000B /* MCP */,
+				F8C0000E2E9100A10000000E /* Hummingbird */,
 			);
 			productName = iMCPTests;
 			productReference = F8C000012E9100A100000001 /* iMCPTests.xctest */;
@@ -760,8 +771,8 @@
 			isa = XCRemoteSwiftPackageReference;
 			repositoryURL = "https://github.com/modelcontextprotocol/swift-sdk";
 			requirement = {
-				kind = upToNextMinorVersion;
-				minimumVersion = 0.12.0;
+				kind = upToNextMajorVersion;
+				minimumVersion = 1.0.0;
 			};
 		};
 		F8D8C48C2DCE0E6800369E5C /* XCRemoteSwiftPackageReference "JSONSchema" */ = {
@@ -786,6 +797,11 @@
 			productName = iMessage;
 		};
 		F810000B2E5700A10000000B /* Hummingbird */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = F810000A2E5700A10000000A /* XCRemoteSwiftPackageReference "hummingbird" */;
+			productName = Hummingbird;
+		};
+		F8C0000E2E9100A10000000E /* Hummingbird */ = {
 			isa = XCSwiftPackageProductDependency;
 			package = F810000A2E5700A10000000A /* XCRemoteSwiftPackageReference "hummingbird" */;
 			productName = Hummingbird;

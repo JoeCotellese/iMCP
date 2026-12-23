@@ -10,6 +10,7 @@ import class Foundation.FileHandle
 import struct Foundation.URL
 import struct Foundation.UUID
 import class Foundation.URLSession
+import class Foundation.URLSessionConfiguration
 import struct Foundation.URLRequest
 import class Foundation.URLResponse
 import class Foundation.HTTPURLResponse
@@ -380,55 +381,18 @@ actor StdioProxy {
                     continue
                 }
 
-                var processedData = data
-
-                // Check for and filter out heartbeat messages using MCP.NetworkTransport.Heartbeat
-                // Assuming MCP module and NetworkTransport.Heartbeat are available
-                if NetworkTransport.Heartbeat.isHeartbeat(processedData) {
-                    await log.debug(
-                        "Heartbeat signature detected in received network data using MCP definition."
-                    )
-
-                    // Try to parse a full heartbeat. MCP.NetworkTransport.Heartbeat.from(data:) checks for minimum length internally.
-                    if let heartbeat = NetworkTransport.Heartbeat.from(data: processedData) {
-                        let heartbeatLength = heartbeat.rawValue.count  // This should typically be 12
-                        await log.debug(
-                            "Full MCP heartbeat message (\(heartbeatLength) bytes) received from network, skipping output."
-                        )
-                        // Remove the full heartbeat from the data
-                        processedData = processedData.dropFirst(heartbeatLength)
-                    } else {
-                        // MCP.NetworkTransport.Heartbeat.isHeartbeat was true, but .from(data:) failed.
-                        // This means we have the magic bytes but not the full message (e.g., data length < 12 but >= 4).
-                        let expectedHeartbeatLength = MCP.NetworkTransport.Heartbeat().rawValue
-                            .count  // Get expected length (12)
-                        await log.debug(
-                            "Partial MCP heartbeat message (<\(expectedHeartbeatLength) bytes) received, discarding this chunk to prevent garbled output."
-                        )
-                        processedData = Data()  // Discard the chunk
-                    }
-                }
-
-                if processedData.isEmpty {
-                    // No data available (or entire chunk was a heartbeat), yield to other tasks
-                    // If original data was not empty, but processedData is, it means it was a heartbeat.
-                    if !data.isEmpty {  // Original data was not empty, so this was a heartbeat
-                        consecutiveEmptyReads = 0  // Reset counter as we did receive something (a heartbeat)
-                    } else {
-                        consecutiveEmptyReads += 1
-                    }
+                if data.isEmpty {
+                    // No data available, yield to other tasks
+                    consecutiveEmptyReads += 1
                     try await Task.sleep(for: .milliseconds(10))
                     continue
-                } else {
-                    // Reset counter when we get actual data (not just a heartbeat)
-                    consecutiveEmptyReads = 0
-                    await log.debug(
-                        "Received \(processedData.count) bytes of application data from network"
-                    )
                 }
 
+                consecutiveEmptyReads = 0
+                await log.debug("Received \(data.count) bytes from network")
+
                 // Add data to buffer for message assembly
-                networkToStdoutBuffer.append(processedData)
+                networkToStdoutBuffer.append(data)
 
                 // Process complete messages (delimited by newlines)
                 while let newlineIndex = networkToStdoutBuffer.firstIndex(of: UInt8(ascii: "\n")) {
@@ -451,7 +415,8 @@ actor StdioProxy {
                             guard let id = json["id"] else { return false }
                             if id is NSNull { return false }
                             // Reject booleans first — NSNumber booleans satisfy is Int / is Double.
-                            if id is Bool { return false }
+                            // `id is Bool` would also reject the numbers 0 and 1.
+                            if CFGetTypeID(id as CFTypeRef) == CFBooleanGetTypeID() { return false }
                             // JSONSerialization returns String, Int, or Double for valid id values
                             return id is String || id is Int || id is Double
                         }()
@@ -676,17 +641,25 @@ actor MCPService: Service {
 
 /// HTTP-based MCP service - discovers port via Bonjour TXT record
 actor HTTPMCPService: Service {
-    private let session: HTTPSession
+    private let relay: HTTPRelay
     private var isRunning = true
+
+    /// A tool list subscription holds one connection open, so allow more than the default 6.
+    private static let urlSession: URLSession = {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.httpMaximumConnectionsPerHost = 64
+        return URLSession(configuration: configuration)
+    }()
 
     /// - Parameter port: Read before every request attempt; the app binds the first free
     ///   port from 9847 and can come back on a different one after a restart.
     init(port: @escaping @Sendable () -> Int) {
         let clientID = UUID().uuidString
-        self.session = HTTPSession(
+        let output = StdoutWriter()
+        let session = HTTPSession(
             clientID: clientID,
             port: port,
-            send: { port, body in try await HTTPMCPService.post(body, port: port, clientID: clientID) },
+            send: { port, post in try await HTTPMCPService.send(post, port: port, clientID: clientID) },
             log: { level, message in
                 Task {
                     switch level {
@@ -695,8 +668,10 @@ actor HTTPMCPService: Service {
                     case .error: await log.error("\(message)")
                     }
                 }
-            }
+            },
+            emit: { await output.write($0) }
         )
+        self.relay = HTTPRelay(session: session, write: { await output.write($0) })
     }
 
     func run() async throws {
@@ -704,7 +679,6 @@ actor HTTPMCPService: Service {
 
         // Main loop: read from stdin, send to server, write response to stdout
         let stdin = FileHandle.standardInput
-        let stdout = FileHandle.standardOutput
 
         var buffer = Data()
 
@@ -725,18 +699,16 @@ actor HTTPMCPService: Service {
 
                 guard !messageData.isEmpty else { continue }
 
-                if var outputData = await session.handle(Data(messageData)) {
-                    outputData.append(UInt8(ascii: "\n"))
-                    stdout.write(outputData)
-                }
+                await relay.receive(Data(messageData))
             }
         }
+        await relay.finish()
     }
 
     /// Posts one message to the app's /mcp endpoint. Throws `HTTPSessionError.unreachable`
     /// only when the connection was refused, so the request never reached the app and is
     /// safe to retry.
-    private static func post(_ data: Data, port: Int, clientID: String) async throws -> HTTPReply {
+    private static func send(_ post: HTTPPost, port: Int, clientID: String) async throws -> HTTPReply {
         var components = URLComponents()
         components.scheme = "http"
         components.host = "127.0.0.1"
@@ -746,14 +718,18 @@ actor HTTPMCPService: Service {
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("application/json, text/event-stream", forHTTPHeaderField: "Accept")
         request.setValue(clientID, forHTTPHeaderField: "X-MCP-Client-ID")
-        request.httpBody = data
+        for (name, value) in post.headers {
+            request.setValue(value, forHTTPHeaderField: name)
+        }
+        request.httpBody = post.body
         request.timeoutInterval = 300  // 5 minutes for long-running tools
 
-        let responseData: Data
+        let bytes: URLSession.AsyncBytes
         let response: URLResponse
         do {
-            (responseData, response) = try await URLSession.shared.data(for: request)
+            (bytes, response) = try await urlSession.bytes(for: request)
         } catch let error as URLError where error.code == .cannotConnectToHost {
             throw HTTPSessionError.unreachable
         }
@@ -761,11 +737,27 @@ actor HTTPMCPService: Service {
         guard let httpResponse = response as? HTTPURLResponse else {
             throw HTTPServiceError.invalidResponse
         }
-        return HTTPReply(status: httpResponse.statusCode, body: responseData)
+        let sessionID = httpResponse.value(forHTTPHeaderField: HTTPHeaderName.sessionID)
+        let contentType = httpResponse.value(forHTTPHeaderField: "Content-Type") ?? ""
+        if contentType.hasPrefix("text/event-stream") {
+            return HTTPReply(
+                status: httpResponse.statusCode, body: Data(), sessionID: sessionID,
+                events: serverSentEvents(in: bytes))
+        }
+        var body = Data()
+        for try await byte in bytes { body.append(byte) }
+        return HTTPReply(status: httpResponse.statusCode, body: body, sessionID: sessionID)
     }
 
     func shutdown() async throws {
         isRunning = false
+    }
+}
+
+/// Writes whole lines to stdout, one at a time.
+actor StdoutWriter {
+    func write(_ message: Data) {
+        FileHandle.standardOutput.write(message + [UInt8(ascii: "\n")])
     }
 }
 

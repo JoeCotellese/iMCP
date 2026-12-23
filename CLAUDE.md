@@ -40,10 +40,11 @@ scripts/e2e-calendar.sh --self-test   # Checks the script's assertions without t
 xcodebuild test -project iMCP.xcodeproj -scheme iMCP -only-testing:iMCPTests   # Unit tests
 scripts/e2e-branding.sh               # Rebrand acceptance (make install first; launches iMCP.app and Pontemac)
 scripts/e2e-branding.sh --self-test   # Checks its assertions without a build
+scripts/e2e-protocol.py               # MCP 2026-07-28 and the older handshake, errors, Host/Origin checks (make install, then relaunch Pontemac first; read-only)
 scripts/e2e-session-recovery.py       # CLI survives app restarts and app-down starts (make install first; quits and relaunches Pontemac)
 ```
 
-`iMCPTests` also compiles `CLI/HTTPSession.swift` directly (the CLI's HTTP relay), through an exception set on the `CLI` folder, because `CLI/main.swift` has top-level code.
+`iMCPTests` also compiles `CLI/HTTPSession.swift` and `CLI/HTTPRelay.swift` directly (the CLI's HTTP relay), through an exception set on the `CLI` folder, because `CLI/main.swift` has top-level code. From `App/` it compiles `HTTP/MCPEndpoint.swift`, `HTTP/HTTPServer.swift` and most of `MCP/`, and tests them with fake tools. `HTTPServerTests` opens a real localhost port, the first free one from 9847.
 
 The e2e script is the only level that exercises the app sandbox. `rkprobe` writes to the "iMCP Probes" and "iMCP Probes Grocery" lists and leaves its reminders there.
 
@@ -92,6 +93,12 @@ Pontemac (a fork of iMCP) is a macOS MCP (Model Context Protocol) server that ex
 
 - **ReminderKitBridge** (`Packages/ReminderKitBridge/`) - Local package that calls Apple's private ReminderKit framework for reminder fields EventKit cannot reach (flagged and tags so far). `Reminders.swift` saves through EventKit first, then applies extras through the bridge; a ReminderKit failure returns `warnings` instead of failing the tool. Private API: this fork can never ship on the App Store.
 
+- **MCPServerFactory** (`App/MCP/`) - Builds the swift-sdk `Server` for every transport: the enabled services' tools (`ServiceToolCatalog`) and the approval check (`ClientApprovalGate`, which remembers the user's answer per client connection). There is no hand-written protocol code in the app.
+
+- **MCPEndpoint** (`App/HTTP/MCPEndpoint.swift`) - Refuses non-local `Host` and `Origin`, then routes `/mcp`: MCP 2026-07-28 requests go to one shared stateless server, older versions to one server per `Mcp-Session-Id`. `HTTPServer.swift` only connects it to Hummingbird.
+
+- **HTTPRelay / HTTPSession** (`CLI/`) - Default path of `pontemac-server`. 2026-07-28 requests run concurrently and need no session. Older versions run one at a time, and `initialize` is replayed when the app lost the session.
+
 - **StdioProxy** (`CLI/main.swift`) - Actor that bridges network connections to stdio for MCP protocol. Handles Bonjour discovery and message buffering.
 
 - **ConnectionState** (`CLI/main.swift`) - Actor for guarding async/await continuation safety.
@@ -99,7 +106,7 @@ Pontemac (a fork of iMCP) is a macOS MCP (Model Context Protocol) server that ex
 ### Data Flow
 
 1. MCP client sends request via stdin to `pontemac-server`
-2. CLI discovers app via Bonjour, relays request over local network
+2. CLI reads `transport.json` and relays the request to the app over local HTTP (default) or Bonjour
 3. App processes request through appropriate service
 4. Service returns JSON-LD formatted response
 5. Response relayed back through CLI to stdout

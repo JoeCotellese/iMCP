@@ -332,7 +332,7 @@ final class CaptureService: NSObject, Service {
                 AudioFormat(
                     rawValue: arguments["format"]?.stringValue ?? AudioFormat.default.rawValue)
                 ?? .mp4
-            let duration = arguments["duration"].flatMap { Double($0) } ?? 10.0
+            let duration = arguments["duration"]?.numberValue ?? 10.0
             let quality = arguments["quality"]?.stringValue ?? "medium"
 
             let tempURL = URL(fileURLWithPath: NSTemporaryDirectory())
@@ -376,7 +376,7 @@ final class CaptureService: NSObject, Service {
                     do {
                         let audioData = try Data(contentsOf: tempURL)
                         try FileManager.default.removeItem(at: tempURL)
-                        let audioValue = Value.data(mimeType: format.mimeType, audioData)
+                        let audioValue = Value.dataURL(mimeType: format.mimeType, audioData)
                         continuation.resume(returning: audioValue)
                     } catch {
                         continuation.resume(throwing: error)
@@ -629,7 +629,7 @@ final class CaptureService: NSObject, Service {
                         }
 
                         timeoutTask.cancel()
-                        let screenshotValue = Value.data(mimeType: format.mimeType, imageData)
+                        let screenshotValue = Value.dataURL(mimeType: format.mimeType, imageData)
                         resumeOnce(.success(screenshotValue))
                     } catch {
                         timeoutTask.cancel()
@@ -718,7 +718,7 @@ private class PhotoCaptureDelegate: NSObject, AVCapturePhotoCaptureDelegate {
                 mimeType = format.mimeType
             }
 
-            let imageValue = Value.data(mimeType: mimeType, processedData)
+            let imageValue = Value.dataURL(mimeType: mimeType, processedData)
             complete(with: .success(imageValue))
         } catch {
             complete(with: .failure(error))

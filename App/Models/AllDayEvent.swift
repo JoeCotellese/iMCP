@@ -15,10 +15,18 @@ enum AllDayEvent {
     /// Reads the isAllDay argument; nil when it was left out. Throws when it is not a boolean.
     static func flag(from value: Value?) throws -> Bool? {
         guard let value, !value.isNull else { return nil }
-        guard let flag = Bool(value, strict: false) else {
+        switch value {
+        case .bool(let flag):
+            return flag
+        case .int(1), .double(1), .string("true"), .string("t"), .string("yes"), .string("y"), .string("on"),
+            .string("1"):
+            return true
+        case .int(0), .double(0), .string("false"), .string("f"), .string("no"), .string("n"), .string("off"),
+            .string("0"):
+            return false
+        default:
             throw error(7, "isAllDay must be true or false, got '\(value)'")
         }
-        return flag
     }
 
     /// Widens a date range to run from midnight on its first day to 23:59:59 on its last day.

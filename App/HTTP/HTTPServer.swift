@@ -1,7 +1,8 @@
-// ABOUTME: Hummingbird HTTP server actor for MCP JSON-RPC transport.
+// ABOUTME: Hummingbird HTTP server actor that carries /mcp requests to MCPEndpoint and its responses back.
 // ABOUTME: Tries ports starting at 9847 until one binds. Exposes boundPort for TXT record.
 
 import Foundation
+import HTTPTypes
 import Hummingbird
 import Logging
 import MCP
@@ -14,24 +15,23 @@ private let defaultStartPort = 9847
 /// Maximum number of ports to try before giving up
 private let maxPortAttempts = 10
 
-/// HTTP server actor that handles MCP JSON-RPC requests over HTTP
+/// Largest request body accepted
+private let maxRequestBodySize = 10 * 1024 * 1024
+
+/// HTTP server actor that listens for MCP requests on localhost
 actor HTTPMCPServer {
     private var serverTask: Task<Void, Swift.Error>?
-    private let requestHandler: MCPRequestHandler
-    private var sseConnections: [UUID: SSEConnection] = [:]
+    private let endpoint: MCPEndpoint
     private var isRunning = false
 
     /// The port the server successfully bound to (nil if not yet started)
     private(set) var boundPort: Int?
 
-    /// Represents an active SSE connection for notifications
-    struct SSEConnection: Sendable {
-        let id: UUID
-        let stream: AsyncStream<String>.Continuation
-    }
+    private let logger: Logging.Logger
 
-    init(requestHandler: MCPRequestHandler) {
-        self.requestHandler = requestHandler
+    init(endpoint: MCPEndpoint, logger: Logging.Logger = Logging.Logger(label: "me.mattt.iMCP.http")) {
+        self.endpoint = endpoint
+        self.logger = logger
     }
 
     /// Start the HTTP server, trying successive ports if needed
@@ -41,8 +41,8 @@ actor HTTPMCPServer {
             return
         }
 
-        // Capture self for use in closures
-        let handler = self.requestHandler
+        let endpoint = self.endpoint
+        try await endpoint.start()
 
         // Build the router
         let router = Router()
@@ -52,97 +52,34 @@ actor HTTPMCPServer {
             return "OK"
         }
 
-        // MCP JSON-RPC endpoint
-        router.post("/mcp") { request, _ -> Response in
-            // Read request body
-            var body = request.body
-            guard let bodyBuffer = try? await body.collect(upTo: 10 * 1024 * 1024) else {
-                log.error("Failed to read request body")
-                // Cannot parse request id, return HTTP error only (no JSON-RPC body)
-                return Response(status: .badRequest)
-            }
-
-            let bodyData = Data(buffer: bodyBuffer)
-
-            guard let bodyString = String(data: bodyData, encoding: .utf8) else {
-                log.error("Invalid UTF-8 in request body")
-                // Cannot parse request id, return HTTP error only (no JSON-RPC body)
-                return Response(status: .badRequest)
-            }
-
-            log.debug("Received MCP request: \(bodyString.prefix(200))...")
-
-            // Extract the request id for use in error responses.
-            // Per JSON-RPC 2.0, error responses MUST include the same id as the request.
-            // If the request has no id (notification), we must not send an error response.
-            let requestJSON = try? JSONSerialization.jsonObject(with: bodyData) as? [String: Any]
-            let requestId = requestJSON?["id"]
-
-            /// Build a JSON-RPC error response using the request's id.
-            /// Returns nil if the request had no id (notification), since notifications
-            /// must never receive a response per JSON-RPC 2.0.
-            func makeErrorResponse(code: Int, message: String, status: HTTPResponse.Status) -> Response {
-                // Only send JSON-RPC error responses for requests (which have an id).
-                // Reject bools explicitly — NSNumber booleans satisfy is Int.
-                guard let id = requestId,
-                      !(id is NSNull),
-                      !(id is Bool),
-                      (id is String || id is Int || id is Double)
-                else {
-                    log.debug("Suppressing error response for request with no valid id (notification or parse failure)")
-                    return Response(status: status)
+        // MCP endpoint
+        for method in [HTTPTypes.HTTPRequest.Method.post, .get, .delete] {
+            router.on("/mcp", method: method) { request, _ -> Response in
+                // Hummingbird moves the Host header into the request's authority.
+                var fields = request.headers.map { ($0.name.rawName, $0.value) }
+                if let authority = request.head.authority {
+                    fields.append((HTTPHeaderName.host, authority))
                 }
+                let headerFields = fields
 
-                // Serialize via JSONSerialization so the id and message are
-                // properly escaped (messages may contain quotes, backslashes,
-                // or control characters from parser/handler errors).
-                let payload: [String: Any] = [
-                    "jsonrpc": "2.0",
-                    "error": ["code": code, "message": message],
-                    "id": id
-                ]
-                guard let data = try? JSONSerialization.data(withJSONObject: payload, options: [.withoutEscapingSlashes]) else {
-                    return Response(status: status)
-                }
-                return Response(
-                    status: status,
-                    headers: [.contentType: "application/json"],
-                    body: .init(byteBuffer: ByteBuffer(data: data))
-                )
-            }
-
-            // Get client identifier from header or generate one
-            let clientID = request.headers[.init("X-MCP-Client-ID")!] ?? "http-client"
-
-            // Process the request through MCPRequestHandler
-            do {
-                let responseString = try await handler.handleRequest(bodyString, clientID: clientID)
-
-                return Response(
-                    status: .ok,
-                    headers: [.contentType: "application/json"],
-                    body: .init(byteBuffer: ByteBuffer(string: responseString))
-                )
-            } catch let error as MCPRequestHandler.RequestError {
-                switch error {
-                case .unauthorized:
-                    return Response(status: .unauthorized)
-                case .pendingApproval:
-                    return Response(
-                        status: .accepted,
-                        headers: [.contentType: "application/json"],
-                        body: .init(byteBuffer: ByteBuffer(string: #"{"status":"pending_approval"}"#))
+                // A client that leaves before its response cancels the request: a tool must not
+                // run once nobody waits for it, such as after a late approval.
+                let response = try await request.body.consumeWithCancellationOnInboundClose { body in
+                    guard let buffer = try? await body.collect(upTo: maxRequestBodySize) else {
+                        log.error("Failed to read request body")
+                        return MCP.HTTPResponse.error(
+                            statusCode: 400, .invalidRequest("Unreadable or oversized request body"))
+                    }
+                    return await endpoint.handle(
+                        MCP.HTTPRequest(
+                            method: method.rawValue,
+                            headerFields: headerFields,
+                            body: buffer.readableBytes > 0 ? Data(buffer: buffer) : nil,
+                            path: request.uri.path
+                        )
                     )
-                case .parseError(let message):
-                    return makeErrorResponse(code: -32700, message: message, status: .badRequest)
-                case .methodNotFound(let method):
-                    return makeErrorResponse(code: -32601, message: "Method not found: \(method)", status: .ok)
-                case .internalError(let message):
-                    return makeErrorResponse(code: -32603, message: message, status: .internalServerError)
                 }
-            } catch {
-                log.error("Error handling MCP request: \(error)")
-                return makeErrorResponse(code: -32603, message: "Internal error", status: .internalServerError)
+                return Self.makeResponse(response)
             }
         }
 
@@ -164,7 +101,7 @@ actor HTTPMCPServer {
                     serverName: Bundle.main.name ?? "Pontemac"
                 ),
                 onServerRunning: { _ in bindOutcome.yield(true) },
-                logger: Logging.Logger(label: "me.mattt.iMCP.http")
+                logger: logger
             )
 
             // Start the server in a task
@@ -216,28 +153,34 @@ actor HTTPMCPServer {
         serverTask?.cancel()
         serverTask = nil
 
-        // Close all SSE connections
-        for (_, connection) in sseConnections {
-            connection.stream.finish()
-        }
-        sseConnections.removeAll()
+        await endpoint.stop()
 
         log.notice("HTTP MCP server stopped")
     }
 
-    /// Send a notification to all connected SSE clients
-    func sendNotification(_ notification: String) async {
-        log.debug("Broadcasting notification to \(self.sseConnections.count) SSE clients")
-        for (_, connection) in self.sseConnections {
-            connection.stream.yield(notification)
+    /// Converts the SDK's response, streaming server-sent events as they are produced
+    private static func makeResponse(_ response: MCP.HTTPResponse) -> Response {
+        var headers = HTTPFields()
+        for (name, value) in response.headers {
+            if let fieldName = HTTPField.Name(name) { headers[fieldName] = value }
         }
-    }
+        // Watching for a client that leaves uses up the connection, so tell clients not to reuse it.
+        headers[.connection] = "close"
+        let status = HTTPTypes.HTTPResponse.Status(code: response.statusCode)
 
-    /// Remove a disconnected SSE connection
-    func removeSSEConnection(_ id: UUID) {
-        if let connection = sseConnections.removeValue(forKey: id) {
-            connection.stream.finish()
-            log.debug("Removed SSE connection: \(id)")
+        switch response.body {
+        case .empty:
+            return Response(status: status, headers: headers)
+        case .data(let data):
+            return Response(status: status, headers: headers, body: .init(byteBuffer: ByteBuffer(data: data)))
+        case .stream(let events):
+            let body = ResponseBody { writer in
+                for try await event in events {
+                    try await writer.write(ByteBuffer(data: event))
+                }
+                try await writer.finish(nil)
+            }
+            return Response(status: status, headers: headers, body: body)
         }
     }
 

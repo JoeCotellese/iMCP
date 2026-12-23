@@ -195,7 +195,7 @@ private func updateConfig(
     throws
 {
     // Update the Pontemac server entry, replacing the fork's old iMCP entry
-    let updatedConfig = ClaudeDesktopConfigMerge.upserting(try Value(imcpServer), into: config)
+    let updatedConfig = ClaudeDesktopConfigMerge.upserting(try Value(encoding: imcpServer), into: config)
 
     // First try with the security-scoped URL if available
     if let secureURL = try? getSecurityScopedConfigURL() {
